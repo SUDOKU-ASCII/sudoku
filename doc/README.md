@@ -6,6 +6,8 @@ Docs map:
 - Beginner guide (EN): [doc/getting-started.en.md](./getting-started.en.md)
 - 零基础上手指南（中文）：[doc/getting-started.zh.md](./getting-started.zh.md)
 - 更新日志（中文）：[doc/CHANGELOG.zh.md](./CHANGELOG.zh.md)
+- External controller API (EN): [doc/api.en.md](./api.en.md)
+- 外部控制器 API（中文）：[doc/api.zh.md](./api.zh.md)
 
 ## Overview
 - **What it is**: TCP tunnel with HTTP masking, Sudoku ASCII/low-entropy obfuscation, and AEAD encryption; optional bandwidth-optimized downlink plus UoT (UDP-over-TCP).
@@ -302,7 +304,7 @@ WantedBy=multi-user.target
 - **握手**：时间戳 + nonce；服务端校验时间偏差与模式是否一致。
 - **下行模式**：默认纯数独下行；`enable_pure_downlink=false` 启用 6bit 拆分下行。
 
-## 协议（更精确的字段定义）
+## 协议
 本节描述的是隧道内部的**逻辑字节格式**。真实网络上的字节仍会先经过数独混淆层（并可选先走 HTTP 伪装）。
 
 ### Record 层（AEAD 分帧）

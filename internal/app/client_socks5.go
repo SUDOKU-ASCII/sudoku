@@ -23,21 +23,22 @@ import (
 	"encoding/binary"
 	"io"
 	"net"
+	"time"
 
-	"github.com/SUDOKU-ASCII/sudoku/internal/config"
 	"github.com/SUDOKU-ASCII/sudoku/internal/protocol"
-	"github.com/SUDOKU-ASCII/sudoku/internal/tunnel"
 	"github.com/SUDOKU-ASCII/sudoku/pkg/connutil"
-	"github.com/SUDOKU-ASCII/sudoku/pkg/dnsutil"
 	"github.com/SUDOKU-ASCII/sudoku/pkg/logx"
 )
+
+// socks5UDPAssociateTimeout bounds the request read so a truncated request cannot pin the goroutine.
+const socks5UDPAssociateTimeout = 10 * time.Second
 
 func writeSocks5Reply(w io.Writer, rep byte) {
 	// VER, REP, RSV, ATYP, BND.ADDR(IPv4=0.0.0.0), BND.PORT(0)
 	_, _ = w.Write([]byte{0x05, rep, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
 }
 
-func handleSocks5(conn net.Conn, cfg *config.Config, routeMgrs *routeManagers, dialer tunnel.Dialer, resolver *dnsutil.Resolver) {
+func (c *client) handleSocks5(conn net.Conn) {
 	defer conn.Close()
 
 	buf := make([]byte, 262)
@@ -58,7 +59,7 @@ func handleSocks5(conn net.Conn, cfg *config.Config, routeMgrs *routeManagers, d
 	switch header[1] {
 	case 0x01: // CONNECT
 	case 0x03: // UDP ASSOCIATE
-		handleSocks5UDPAssociate(conn, cfg, routeMgrs, dialer, resolver)
+		c.handleSocks5UDPAssociate(conn)
 		return
 	default:
 		writeSocks5Reply(conn, 0x07) // Command not supported
@@ -70,7 +71,7 @@ func handleSocks5(conn net.Conn, cfg *config.Config, routeMgrs *routeManagers, d
 		return
 	}
 
-	targetConn, decision, success := dialTarget("TCP", conn.RemoteAddr(), destAddrStr, destIP, cfg, routeMgrs, dialer, resolver)
+	targetConn, decision, success := c.dialTarget("Socks5", conn, destAddrStr, destIP)
 	if !success {
 		if decision.action == routeActionReject {
 			writeSocks5Reply(conn, 0x02) // Connection not allowed by ruleset
@@ -84,25 +85,34 @@ func handleSocks5(conn net.Conn, cfg *config.Config, routeMgrs *routeManagers, d
 	connutil.PipeConn(conn, targetConn)
 }
 
-func handleSocks5UDPAssociate(ctrl net.Conn, cfg *config.Config, routeMgrs *routeManagers, dialer tunnel.Dialer, resolver *dnsutil.Resolver) {
-	uotDialer, ok := dialer.(tunnel.UoTDialer)
-	if !ok {
-		writeSocks5Reply(ctrl, 0x07)
+func (c *client) handleSocks5UDPAssociate(ctrl net.Conn) {
+	_ = ctrl.SetReadDeadline(time.Now().Add(socks5UDPAssociateTimeout))
+	_, _, requestedIP, err := protocol.ReadAddress(ctrl)
+	_ = ctrl.SetReadDeadline(time.Time{})
+	if err != nil {
+		writeSocks5Reply(ctrl, 0x01)
 		return
 	}
-
 	localIP := ipFromNetAddr(ctrl.LocalAddr())
 	remoteIP := ipFromNetAddr(ctrl.RemoteAddr())
-	advertiseIP := selectUDPAssociateAdvertiseIP(localIP, remoteIP)
+	advertiseIP := udpAssociateAdvertiseIP(localIP, remoteIP, requestedIP)
 
 	udpConn, udpNet, err := listenUDPAssociate(localIP, remoteIP, advertiseIP)
+	if err != nil && advertiseIP != nil && advertiseIP.IsLoopback() {
+		// The requested loopback family may not exist on this host (e.g. IPv6
+		// disabled). Fall back to the control connection's family; opposite-
+		// family destinations are still proxied by the session.
+		advertiseIP = selectUDPAssociateAdvertiseIP(localIP, remoteIP)
+		udpConn, udpNet, err = listenUDPAssociate(localIP, remoteIP, advertiseIP)
+	}
 	if err != nil {
 		writeSocks5Reply(ctrl, 0x01)
 		return
 	}
 
-	uotConn, err := uotDialer.DialUDPOverTCP()
+	uotConn, chain, err := c.out.dialUoT(c.routing.Load().mode == "global")
 	if err != nil {
+		logx.Warnf("SOCKS5/UDP", "Dial Failed: %v", err)
 		_ = udpConn.Close()
 		writeSocks5Reply(ctrl, 0x01)
 		return
@@ -115,8 +125,8 @@ func handleSocks5UDPAssociate(ctrl net.Conn, cfg *config.Config, routeMgrs *rout
 		return
 	}
 
-	logx.Infof("SOCKS5/UDP", "Associate ready on %s -> %s", udpConn.LocalAddr().String(), cfg.ServerAddress)
-	newUoTClientSession(ctrl, udpConn, uotConn, udpNet, cfg, routeMgrs, resolver).run()
+	logx.Infof("SOCKS5/UDP", "Associate ready on %s -> %s", udpConn.LocalAddr().String(), chain[0])
+	newUoTClientSession(ctrl, udpConn, uotConn, udpNet, c, chain).run()
 }
 
 func buildUDPAssociateReply(host net.IP, port int, localIP net.IP, remoteIP net.IP) []byte {

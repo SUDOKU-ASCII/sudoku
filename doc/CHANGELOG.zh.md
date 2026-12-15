@@ -1,11 +1,17 @@
 # 更新日志
 
-## v0.5.2.0（未发布）
+## v0.5.2-1（2026-11-01）
+- `fix/socks5`: 修复本地 SOCKS5 客户端 UDP ASSOCIATE 选中无关网卡地址的问题（#37）。loopback 客户端现在保留 loopback 中继，并按 UDP 请求的地址族选择 IPv4/IPv6；LAN 客户端仍使用实际接入的网关地址。补上相反地址族 direct 目标的代理回退，避免 udp6 中继直写 IPv4 失败时拆掉整个 UDP 关联；IPv6 不可用时回退到控制连接地址族。
+- `security`: Linux 构建通过 `//go:debug multipathtcp=0` 关闭 MPTCP 监听，移除 CVE-2026-98432 已公开利用链所需的 MPTCP listener；完整修复仍需升级宿主内核。
+- `docs`: 反向代理支持与 Sudoku 协议端口复用：`reverse.listen` 绑定回环地址，并把 `fallback_address` 指向该地址即可只公开一个端口。
+
+## v0.5.2.0
 一次不改协议的整体重构与性能优化：wire 格式与命令行参数均未变化，配置 JSON 与短链接只新增可选的节点名（`name` / `n`），与 v0.5.1 / v0.5.0 以及 mihomo、Anywhere 双向互通（`tests/interop_test.go` 以真实进程对照参考二进制验证，另有 v0.5.1 golden 向量固定解码行为）。
 
 ### 新功能
 - `users`: 服务端新增 `users` 白名单。按握手中的用户哈希识别用户（`key` 可填客户端私钥或 8–16 位哈希前缀，按长度区分），哈希不在列表中的连接即使握手成功也会被拒绝；每个用户可配置 `alias`（日志显示 `[User:alias]`）、`bandwidth`（`[服务端→客户端, 客户端→服务端]`，单位 Mbps，限制解码后的负载速率）、`data`（每月 GB，按 wire 流量双向累计，用尽后断开并拒绝新连接，每个自然月自动清零；用量每分钟及退出时写入配置文件旁的 `<配置名>.usage.json`，重启后继续累计）与 `blocked`。不配置 `users` 时行为不变，协议无改动。
 - `cli`: `-tui` 向导重做。分 节点 → 加密 → 确认 三页：只问公网地址、服务端端口（默认随机挑一个本机空闲的 30000 以上高位端口，输入时即检查能否监听）、节点名、AEAD 与 ASCII 模式，最后一页汇总确认后才写文件；Esc / Ctrl+C 取消且不写任何文件。其余项固定：padding 5–15%、纯 Sudoku 下行、不用自定义表、不开 mux，客户端 mixed 端口默认 10233。HTTP mask 预先配好 `auto` 模式与随机 path root（6–10 位）：服务端启用（同时接受裸 TCP），客户端配置与短链接带上同样的 mask 参数但 `disable: true`，以后只改这一项就能走 CDN。非终端环境仍退回逐行提问。
+- `controller`: 新增 Clash/mihomo 语义的外部控制器（`external_controller` + `secret`，默认关闭），可接入 zashboard、metacubexd、yacd 等面板。客户端提供节点与分组（`PROXY` / `Balance` / `GLOBAL` 选择）、规则与规则提供者、实时连接（含 SOCKS5 UDP 各目的地址）及断开、流量与内存推流、日志推流、节点延迟测试，以及 `rule` / `global` / `direct` 模式实时切换；服务端提供只读 `/users`：用户数、活跃用户、每个用户的实时上下行速率与已用流量。未开启时不做任何连接统计，转发路径不变。接口文档见 [api.zh.md](./api.zh.md)。
 - `config`: 新增可选的节点名，配置里是 `name`，短链接里是 `n`；`-export-link` 与 `-link` 双向保留，客户端启动日志里显示。旧短链接没有 `n` 也照常解析，其它实现会忽略这个字段。
 
 ### 性能
