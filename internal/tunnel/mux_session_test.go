@@ -40,7 +40,7 @@ func TestMuxSession_KeepaliveUsesPingAndAcceptsPong(t *testing.T) {
 		_ = peerConn.Close()
 	})
 
-	session.startKeepalive(10*time.Millisecond, muxKeepalivePing)
+	session.startPingKeepalive(10 * time.Millisecond)
 	_ = peerConn.SetReadDeadline(time.Now().Add(time.Second))
 
 	var header [muxHeaderSize]byte
@@ -154,7 +154,7 @@ func TestMuxStream_EnqueueAfterCloseDoesNotBlock(t *testing.T) {
 		}
 	}
 
-	st.abort(io.ErrClosedPipe)
+	st.closeNoSend(io.ErrClosedPipe)
 	if err := st.enqueue(&muxChunk{data: payload}); err != nil {
 		t.Fatalf("enqueue after close: %v", err)
 	}

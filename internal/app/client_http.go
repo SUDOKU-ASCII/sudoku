@@ -21,35 +21,29 @@ package app
 
 import (
 	"bufio"
-	"io"
 	"net"
 	"net/http"
-	"slices"
 	"strings"
-	"sync"
 
+	"github.com/SUDOKU-ASCII/sudoku/internal/config"
+	"github.com/SUDOKU-ASCII/sudoku/internal/tunnel"
 	"github.com/SUDOKU-ASCII/sudoku/pkg/connutil"
+	"github.com/SUDOKU-ASCII/sudoku/pkg/dnsutil"
+	"github.com/SUDOKU-ASCII/sudoku/pkg/obfs/sudoku"
 )
 
-func (c *client) handleHTTP(conn net.Conn) {
+func handleHTTP(conn net.Conn, cfg *config.Config, _ *sudoku.Table, routeMgrs *routeManagers, dialer tunnel.Dialer, resolver *dnsutil.Resolver) {
 	defer conn.Close()
 
-	req, early, err := readProxyRequest(conn)
+	req, err := http.ReadRequest(bufio.NewReader(conn))
 	if err != nil {
 		return
-	}
-	if len(early) > 0 {
-		conn = &peekConn{Conn: conn, peeked: early}
 	}
 
 	host := ensureHostPort(req.Host, req.Method)
 	destIP := net.ParseIP(hostOnly(host))
-	inbound := "HTTP"
-	if req.Method == http.MethodConnect {
-		inbound = "HTTPS"
-	}
 
-	targetConn, decision, success := c.dialTarget(inbound, conn, host, destIP)
+	targetConn, decision, success := dialTarget("TCP", conn.RemoteAddr(), host, destIP, cfg, routeMgrs, dialer, resolver)
 	if !success {
 		if decision.action == routeActionReject {
 			_, _ = conn.Write([]byte("HTTP/1.1 403 Forbidden\r\n\r\n"))
@@ -76,7 +70,7 @@ func (c *client) handleHTTP(conn net.Conn) {
 
 		retryable := req.Body == nil || req.Body == http.NoBody
 		if retryable && req.ContentLength <= 0 {
-			if targetConn2, _, ok := c.dialTarget(inbound, conn, host, destIP); ok {
+			if targetConn2, _, ok := dialTarget("TCP", conn.RemoteAddr(), host, destIP, cfg, routeMgrs, dialer, resolver); ok {
 				if err2 := req.Write(targetConn2); err2 == nil {
 					connutil.PipeConn(conn, targetConn2)
 					return
@@ -89,26 +83,6 @@ func (c *client) handleHTTP(conn net.Conn) {
 		return
 	}
 	connutil.PipeConn(conn, targetConn)
-}
-
-var httpReaders = sync.Pool{New: func() any { return bufio.NewReader(nil) }}
-
-// readProxyRequest parses the request head. For CONNECT it also returns the bytes the client sent behind the
-// head, which belong to the tunnel, and recycles the reader; other methods keep it because the body reads from it.
-func readProxyRequest(r io.Reader) (req *http.Request, early []byte, err error) {
-	br := httpReaders.Get().(*bufio.Reader)
-	br.Reset(r)
-	req, err = http.ReadRequest(br)
-	if err == nil && req.Method != http.MethodConnect {
-		return req, nil, nil
-	}
-	if n := br.Buffered(); err == nil && n > 0 {
-		pending, _ := br.Peek(n)
-		early = slices.Clone(pending)
-	}
-	br.Reset(nil)
-	httpReaders.Put(br)
-	return req, early, err
 }
 
 func defaultPortForMethod(method string) string {
@@ -129,8 +103,17 @@ func ensureHostPort(host string, method string) string {
 
 	port := defaultPortForMethod(method)
 
-	trimmed := strings.TrimSuffix(strings.TrimPrefix(host, "["), "]")
+	trimmed := host
+	if strings.HasPrefix(trimmed, "[") {
+		trimmed = strings.TrimPrefix(trimmed, "[")
+	}
+	if strings.HasSuffix(trimmed, "]") {
+		trimmed = strings.TrimSuffix(trimmed, "]")
+	}
 	if ip := net.ParseIP(trimmed); ip != nil {
+		return net.JoinHostPort(ip.String(), port)
+	}
+	if ip := net.ParseIP(host); ip != nil {
 		return net.JoinHostPort(ip.String(), port)
 	}
 	return net.JoinHostPort(host, port)

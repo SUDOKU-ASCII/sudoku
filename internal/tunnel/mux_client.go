@@ -20,9 +20,12 @@ with this application without prior consent.
 package tunnel
 
 import (
+	"bytes"
 	"fmt"
 	"io"
 	"net"
+
+	"github.com/SUDOKU-ASCII/sudoku/internal/protocol"
 )
 
 // MuxClient opens multiple target streams over an already-upgraded Sudoku tunnel connection.
@@ -38,7 +41,7 @@ func NewMuxClient(conn net.Conn) (*MuxClient, error) {
 		return nil, fmt.Errorf("nil conn")
 	}
 	sess := newMuxSession(conn, nil)
-	sess.startKeepalive(muxKeepaliveInterval, muxKeepaliveIdle)
+	sess.startKeepalive(muxKeepaliveInterval)
 	return &MuxClient{sess: sess}, nil
 }
 
@@ -51,12 +54,18 @@ func (c *MuxClient) Dial(destAddrStr string) (net.Conn, error) {
 		return nil, c.sess.closedErr()
 	}
 
-	payload, err := encodeMuxOpenTarget(destAddrStr)
-	if err != nil {
-		return nil, err
+	var addrBuf bytes.Buffer
+	if err := protocol.WriteAddress(&addrBuf, destAddrStr); err != nil {
+		return nil, fmt.Errorf("encode address failed: %w", err)
 	}
-	st, err := openMuxStream(c.sess, payload)
-	if err != nil {
+
+	streamID := c.sess.nextStreamID()
+	st := newMuxStream(c.sess, streamID)
+	c.sess.registerStream(st)
+
+	if err := c.sess.sendFrame(muxFrameOpen, streamID, addrBuf.Bytes()); err != nil {
+		st.closeNoSend(err)
+		c.sess.removeStream(streamID)
 		return nil, fmt.Errorf("mux open failed: %w", err)
 	}
 	return st, nil

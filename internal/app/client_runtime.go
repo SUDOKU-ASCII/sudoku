@@ -1,7 +1,6 @@
 package app
 
 import (
-	"cmp"
 	"context"
 	"fmt"
 	"strings"
@@ -87,27 +86,35 @@ func buildClientRuntimes(configs []*config.Config, tableSets [][]*sudoku.Table) 
 	return runtimes, nil
 }
 
-func buildOutbounds(runtimes []*clientRuntime) (*outbounds, error) {
+func buildOutboundDialer(runtimes []*clientRuntime) (tunnel.Dialer, error) {
 	if len(runtimes) == 0 {
 		return nil, fmt.Errorf("no client runtimes provided")
 	}
-	names := make([]string, len(runtimes))
+	if len(runtimes) == 1 {
+		rt := runtimes[0]
+		if rt.Config.SessionMuxEnabled() {
+			logx.Infof("Init", "Enabled session mux (single tunnel, multi-target)")
+		}
+		return rt.Dialer, nil
+	}
+
+	nodes := make([]tunnel.BalancedNode, 0, len(runtimes))
 	muxCount := 0
-	for i, rt := range runtimes {
-		names[i] = cmp.Or(rt.Config.Name, rt.NodeID)
+	for _, rt := range runtimes {
 		if rt.Config.SessionMuxEnabled() {
 			muxCount++
 		}
+		nodes = append(nodes, tunnel.BalancedNode{
+			ID:     rt.NodeID,
+			Dialer: rt.Dialer,
+		})
 	}
+
 	if muxCount > 0 {
 		logx.Infof("Init", "Enabled session mux on %d/%d outbound node(s)", muxCount, len(runtimes))
 	}
 
-	nodes := make([]outboundNode, len(runtimes))
-	for i, name := range uniqueNodeNames(names) {
-		nodes[i] = outboundNode{name: name, dialer: runtimes[i].Dialer}
-	}
-	return newOutbounds(nodes)
+	return tunnel.NewBalancedDialer(nodes)
 }
 
 func startMuxWarmers(runtimes []*clientRuntime) func() {
@@ -154,6 +161,9 @@ func startMuxWarmers(runtimes []*clientRuntime) func() {
 }
 
 func clientNodeID(cfg *config.Config) string {
+	if cfg == nil {
+		return "client-node"
+	}
 	serverAddr := strings.TrimSpace(cfg.ServerAddress)
 	if serverAddr == "" {
 		serverAddr = "unknown-server"

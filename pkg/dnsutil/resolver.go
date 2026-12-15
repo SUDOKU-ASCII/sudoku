@@ -21,280 +21,417 @@ package dnsutil
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"net"
-	"net/netip"
+	"strings"
 	"sync"
 	"time"
 )
 
-const (
-	maxCacheEntries = 4096
-	// maxStaleAge bounds how long past its TTL an entry may still answer when every server fails.
-	maxStaleAge = 24 * time.Hour
-)
-
-// benchmarkNet is the range fake-IP DNS servers answer with; real lookups never return it.
-var benchmarkNet = netip.MustParsePrefix("198.18.0.0/15")
-
-var (
-	errNoIPRecords = errors.New("no ip records found")
-	errEmptyHost   = errors.New("empty host")
-)
-
-// lookupIPFunc has the shape of net.Resolver.LookupNetIP.
-type lookupIPFunc func(ctx context.Context, network, host string) ([]netip.Addr, error)
-
-var systemLookup lookupIPFunc = net.DefaultResolver.LookupNetIP
+type lookupIPFunc func(ctx context.Context, network, host string) ([]net.IP, error)
 
 type nameServer interface {
-	LookupIPv4(ctx context.Context, host string) ([]netip.Addr, error)
+	LookupIP(ctx context.Context, network, host string) ([]net.IP, error)
 }
 
-type localNameServer struct {
-	lookup lookupIPFunc
-}
-
-func (s localNameServer) LookupIPv4(ctx context.Context, host string) ([]netip.Addr, error) {
-	return s.lookup(ctx, "ip4", host)
-}
-
-// cacheEntry keeps only the address Resolve hands out, already rendered.
 type cacheEntry struct {
-	ip        string
+	ips       []net.IP
 	expiresAt time.Time
 }
 
-// lookupCall is one in-flight server query shared by every caller asking for the same host.
-type lookupCall struct {
-	done  chan struct{}
-	entry cacheEntry
-	err   error
-}
-
 type Resolver struct {
-	mu        sync.RWMutex
-	cache     map[string]cacheEntry
-	inflight  map[string]*lookupCall
-	ttl       time.Duration
-	timeout   time.Duration
-	bogusNets []netip.Prefix
-	servers   []nameServer
+	mu      sync.RWMutex
+	cache   map[string]cacheEntry
+	ttl     time.Duration
+	timeout time.Duration
+
+	disableCache       bool
+	disableExpire      bool
+	disableBogusFilter bool
+	bogusNets          []*net.IPNet
+	servers            []nameServer
 }
 
-var defaultResolver = newResolver(defaultCacheTTL, nil)
+type localNameServer struct {
+	lookupFn lookupIPFunc
+}
+
+func (s localNameServer) LookupIP(ctx context.Context, network, host string) ([]net.IP, error) {
+	if s.lookupFn != nil {
+		return s.lookupFn(ctx, network, host)
+	}
+	return net.DefaultResolver.LookupIP(ctx, network, host)
+}
+
+var (
+	defaultResolverMu sync.RWMutex
+	defaultResolver   = newResolver(defaultCacheTTL, nil)
+)
 
 func NewResolver(opts Options) (*Resolver, error) {
-	timeout := opts.Timeout
-	if timeout <= 0 {
-		timeout = defaultLookupTimeout
+	opts = opts.Normalized()
+	if err := opts.Validate(); err != nil {
+		return nil, err
 	}
-	servers, err := buildNameServers(opts.Servers, timeout)
+	servers, err := buildNameServers(opts)
 	if err != nil {
 		return nil, err
 	}
-	r := newResolver(defaultCacheTTL, nil)
-	r.timeout = timeout
-	r.bogusNets = []netip.Prefix{benchmarkNet}
-	r.servers = servers
-	return r, nil
-}
-
-func newResolver(ttl time.Duration, lookup lookupIPFunc) *Resolver {
-	if lookup == nil {
-		lookup = systemLookup
+	bogusNets, err := parseBogusNets(opts)
+	if err != nil {
+		return nil, err
 	}
 	return &Resolver{
-		cache:    make(map[string]cacheEntry),
-		inflight: make(map[string]*lookupCall),
-		ttl:      ttl,
-		timeout:  defaultLookupTimeout,
-		servers:  []nameServer{localNameServer{lookup: lookup}},
-	}
+		cache:              make(map[string]cacheEntry),
+		ttl:                opts.cacheTTL(),
+		timeout:            opts.timeout(),
+		disableCache:       opts.DisableCache,
+		disableExpire:      opts.DisableExpire,
+		disableBogusFilter: opts.DisableBogusFilter,
+		bogusNets:          bogusNets,
+		servers:            servers,
+	}, nil
 }
 
-func buildNameServers(specs []ServerOptions, timeout time.Duration) ([]nameServer, error) {
-	if len(specs) == 0 {
-		return []nameServer{localNameServer{lookup: systemLookup}}, nil
+func newResolver(ttl time.Duration, fn lookupIPFunc) *Resolver {
+	if ttl <= 0 {
+		ttl = defaultCacheTTL
 	}
-	servers := make([]nameServer, 0, len(specs))
-	for _, spec := range specs {
-		switch spec.Type {
-		case serverTypeLocal:
-			servers = append(servers, localNameServer{lookup: systemLookup})
-		case serverTypeDoH:
-			ns, err := newHTTPSNameServer(spec, timeout)
-			if err != nil {
-				return nil, err
-			}
-			servers = append(servers, ns)
-		default:
-			return nil, fmt.Errorf("unsupported dns server type %q", spec.Type)
+	if fn == nil {
+		fn = func(ctx context.Context, network, host string) ([]net.IP, error) {
+			return net.DefaultResolver.LookupIP(ctx, network, host)
 		}
 	}
-	return servers, nil
+	return &Resolver{
+		cache:   make(map[string]cacheEntry),
+		ttl:     ttl,
+		timeout: defaultLookupTimeout,
+		servers: []nameServer{localNameServer{lookupFn: fn}},
+	}
 }
 
-// Resolve resolves addr with the process-wide system-DNS resolver.
-func Resolve(ctx context.Context, addr string) (string, error) {
-	return defaultResolver.Resolve(ctx, addr)
+func Default() *Resolver {
+	defaultResolverMu.RLock()
+	r := defaultResolver
+	defaultResolverMu.RUnlock()
+	if r == nil {
+		return newResolver(defaultCacheTTL, nil)
+	}
+	return r
 }
 
-// Resolve replaces the host of a host:port address with its first IPv4 address.
+func ResolveWithCache(ctx context.Context, addr string) (string, error) {
+	return Default().Resolve(ctx, addr)
+}
+
+func LookupIPsWithCache(ctx context.Context, host string) ([]net.IP, error) {
+	return Default().LookupIPs(ctx, host)
+}
+
 func (r *Resolver) Resolve(ctx context.Context, addr string) (string, error) {
 	if addr == "" {
-		return "", errors.New("empty address")
+		return "", fmt.Errorf("empty address")
 	}
 	host, port, err := net.SplitHostPort(addr)
 	if err != nil {
 		return "", fmt.Errorf("invalid address %q: %w", addr, err)
 	}
-	if _, ok := ParseIPLiteral(host); ok {
+	if ip := net.ParseIP(host); ip != nil {
 		return addr, nil
 	}
-	ip, err := r.lookupHost(ctx, host)
+	ips, err := r.LookupIPs(ctx, host)
 	if err != nil {
 		return "", err
 	}
-	return net.JoinHostPort(ip, port), nil
+	selected := pickPreferredIP(ips)
+	if selected == nil {
+		return "", fmt.Errorf("no usable ip found for host %s", host)
+	}
+	return net.JoinHostPort(selected.String(), port), nil
 }
 
-// lookupHost returns the address to dial for host. An expired entry still answers
-// when refreshing fails, until it is maxStaleAge past its TTL.
-func (r *Resolver) lookupHost(ctx context.Context, host string) (string, error) {
-	key := normalizeHost(host)
-	if key == "" {
-		return "", errEmptyHost
+func (r *Resolver) LookupIPs(ctx context.Context, host string) ([]net.IP, error) {
+	hostKey, hostIP := normalizeHost(host)
+	if hostIP != nil {
+		return []net.IP{hostIP}, nil
 	}
-	if literal, ok := ParseIPLiteral(key); ok {
-		return literal.Unmap().String(), nil
+	if hostKey == "" {
+		return nil, fmt.Errorf("empty host")
 	}
 
 	now := time.Now()
+	cachedIPs, expired := r.lookup(hostKey, now)
+	if len(cachedIPs) > 0 && !expired {
+		return copyIPs(cachedIPs), nil
+	}
+
+	ips, err := r.lookupFresh(ctx, hostKey)
+	if err != nil {
+		if len(cachedIPs) > 0 && !r.disableExpire {
+			return copyIPs(cachedIPs), nil
+		}
+		return nil, fmt.Errorf("dns lookup failed for %s: %w", hostKey, err)
+	}
+	ips = r.filterIPs(normalizeIPs(ips))
+	if len(ips) == 0 {
+		if len(cachedIPs) > 0 && !r.disableExpire {
+			return copyIPs(cachedIPs), nil
+		}
+		return nil, fmt.Errorf("no usable ip found for host %s", hostKey)
+	}
+	r.store(hostKey, ips, now)
+	return copyIPs(ips), nil
+}
+
+func (r *Resolver) lookup(hostKey string, now time.Time) ([]net.IP, bool) {
+	if r == nil || r.disableCache {
+		return nil, false
+	}
 	r.mu.RLock()
-	entry, cached := r.cache[key]
+	entry, ok := r.cache[hostKey]
 	r.mu.RUnlock()
-	if cached && !now.After(entry.expiresAt) {
-		return entry.ip, nil
+	if !ok {
+		return nil, false
 	}
-
-	fresh, err := r.refresh(ctx, key)
-	if err == nil {
-		return fresh.ip, nil
+	if now.After(entry.expiresAt) {
+		return entry.ips, true
 	}
-	if cached && now.Before(entry.expiresAt.Add(maxStaleAge)) {
-		return entry.ip, nil
-	}
-	return "", fmt.Errorf("dns lookup failed for %s: %w", key, err)
+	return entry.ips, false
 }
 
-// refresh joins the in-flight query for key or starts one. The query outlives the
-// caller that started it, so one caller giving up does not fail the others.
-func (r *Resolver) refresh(ctx context.Context, key string) (cacheEntry, error) {
+func (r *Resolver) store(hostKey string, ips []net.IP, now time.Time) {
+	if r == nil || r.disableCache {
+		return
+	}
+	ips = normalizeIPs(ips)
+	if len(ips) == 0 {
+		return
+	}
 	r.mu.Lock()
-	call, running := r.inflight[key]
-	if !running {
-		call = &lookupCall{done: make(chan struct{})}
-		r.inflight[key] = call
+	r.cache[hostKey] = cacheEntry{
+		ips:       copyIPs(ips),
+		expiresAt: now.Add(r.ttl),
 	}
 	r.mu.Unlock()
-
-	if !running {
-		queryCtx, cancel := r.queryContext(ctx)
-		go r.runQuery(queryCtx, cancel, key, call)
-	}
-	select {
-	case <-call.done:
-		return call.entry, call.err
-	case <-ctx.Done():
-		return cacheEntry{}, ctx.Err()
-	}
 }
 
-// queryContext keeps the caller's values and deadline but not its cancellation.
-func (r *Resolver) queryContext(ctx context.Context) (context.Context, context.CancelFunc) {
-	detached := context.WithoutCancel(ctx)
-	if deadline, ok := ctx.Deadline(); ok {
-		return context.WithDeadline(detached, deadline)
+func (r *Resolver) lookupFresh(ctx context.Context, host string) ([]net.IP, error) {
+	if ctx == nil {
+		ctx = context.Background()
 	}
-	return context.WithTimeout(detached, r.timeout)
-}
-
-func (r *Resolver) runQuery(ctx context.Context, cancel context.CancelFunc, key string, call *lookupCall) {
-	defer cancel()
-	ip, err := r.queryServers(ctx, key)
-
-	r.mu.Lock()
-	if err == nil {
-		now := time.Now()
-		call.entry = cacheEntry{ip: ip, expiresAt: now.Add(r.ttl)}
-		r.putLocked(key, call.entry, now)
+	if _, ok := ctx.Deadline(); !ok && r != nil && r.timeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, r.timeout)
+		defer cancel()
 	}
-	call.err = err
-	delete(r.inflight, key)
-	r.mu.Unlock()
-	close(call.done)
-}
-
-// putLocked inserts entry, first making room by dropping entries too stale to ever
-// be served again and then, if still full, the one expiring soonest.
-func (r *Resolver) putLocked(key string, entry cacheEntry, now time.Time) {
-	if _, exists := r.cache[key]; !exists && len(r.cache) >= maxCacheEntries {
-		var oldestKey string
-		var oldest time.Time
-		for k, e := range r.cache {
-			if now.After(e.expiresAt.Add(maxStaleAge)) {
-				delete(r.cache, k)
-			} else if oldestKey == "" || e.expiresAt.Before(oldest) {
-				oldestKey, oldest = k, e.expiresAt
-			}
-		}
-		if len(r.cache) >= maxCacheEntries {
-			delete(r.cache, oldestKey)
-		}
-	}
-	r.cache[key] = entry
-}
-
-// queryServers asks the servers in order and returns the first usable address.
-func (r *Resolver) queryServers(ctx context.Context, host string) (string, error) {
 	var firstErr error
-	for _, srv := range r.servers {
-		addrs, err := srv.LookupIPv4(ctx, host)
-		if err == nil && len(addrs) == 0 {
-			err = errNoIPRecords
+	servers := r.servers
+	if len(servers) == 0 {
+		servers = []nameServer{localNameServer{}}
+	}
+	for _, srv := range servers {
+		ips, err := r.lookupOnServer(ctx, srv, host)
+		if err == nil && len(ips) > 0 {
+			return ips, nil
 		}
-		if err != nil {
-			if firstErr == nil {
-				firstErr = err
-			}
-			continue
-		}
-		if addr, ok := r.firstUsable(addrs); ok {
-			return addr.String(), nil
+		if err != nil && firstErr == nil {
+			firstErr = err
 		}
 	}
 	if firstErr == nil {
-		firstErr = errNoIPRecords
+		firstErr = fmt.Errorf("no ip records found")
 	}
-	return "", firstErr
+	return nil, firstErr
 }
 
-// firstUsable returns the first valid address that is not in a bogus range.
-func (r *Resolver) firstUsable(addrs []netip.Addr) (netip.Addr, bool) {
-	for _, addr := range addrs {
-		addr = addr.Unmap()
-		if addr.IsValid() && !r.isBogus(addr) {
-			return addr, true
+func (r *Resolver) lookupOnServer(ctx context.Context, srv nameServer, host string) ([]net.IP, error) {
+	type result struct {
+		ips []net.IP
+		err error
+	}
+
+	networks := []string{"ip4"}
+	ch := make(chan result, len(networks))
+
+	var wg sync.WaitGroup
+	for _, network := range networks {
+		network := network
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			ips, err := srv.LookupIP(ctx, network, host)
+			select {
+			case ch <- result{ips: ips, err: err}:
+			case <-ctx.Done():
+			}
+		}()
+	}
+
+	go func() {
+		wg.Wait()
+		close(ch)
+	}()
+
+	var allIPs []net.IP
+	var firstErr error
+	for res := range ch {
+		if res.err == nil && len(res.ips) > 0 {
+			allIPs = append(allIPs, res.ips...)
+		} else if res.err != nil && firstErr == nil {
+			firstErr = res.err
 		}
 	}
-	return netip.Addr{}, false
+	if len(allIPs) == 0 {
+		if firstErr == nil {
+			firstErr = fmt.Errorf("no ip records found")
+		}
+		return nil, firstErr
+	}
+	return r.filterIPs(normalizeIPs(allIPs)), nil
 }
 
-func (r *Resolver) isBogus(addr netip.Addr) bool {
-	for _, prefix := range r.bogusNets {
-		if prefix.Contains(addr) {
+func normalizeHost(host string) (string, net.IP) {
+	host = strings.TrimSpace(host)
+	if host == "" {
+		return "", nil
+	}
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		host = h
+	}
+	host = strings.TrimPrefix(host, "[")
+	host = strings.TrimSuffix(host, "]")
+	host = strings.TrimSuffix(host, ".")
+	host = strings.ToLower(host)
+	if ip := net.ParseIP(host); ip != nil {
+		return host, ip
+	}
+	return host, nil
+}
+
+func normalizeIPs(ips []net.IP) []net.IP {
+	if len(ips) == 0 {
+		return nil
+	}
+	out := make([]net.IP, 0, len(ips))
+	seen := make(map[string]struct{}, len(ips))
+	for _, ip := range ips {
+		if ip == nil {
+			continue
+		}
+		if ip4 := ip.To4(); ip4 != nil {
+			key := ip4.String()
+			if _, ok := seen[key]; ok {
+				continue
+			}
+			seen[key] = struct{}{}
+			out = append(out, ip4)
+			continue
+		}
+		if ip16 := ip.To16(); ip16 != nil {
+			key := ip16.String()
+			if _, ok := seen[key]; ok {
+				continue
+			}
+			seen[key] = struct{}{}
+			out = append(out, ip16)
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+func pickPreferredIP(ips []net.IP) net.IP {
+	ips = normalizeIPs(append([]net.IP(nil), ips...))
+	if len(ips) == 0 {
+		return nil
+	}
+	return ips[0]
+}
+
+func copyIPs(ips []net.IP) []net.IP {
+	if len(ips) == 0 {
+		return nil
+	}
+	out := make([]net.IP, 0, len(ips))
+	for _, ip := range ips {
+		if ip == nil {
+			continue
+		}
+		out = append(out, append(net.IP(nil), ip...))
+	}
+	return out
+}
+
+func buildNameServers(opts Options) ([]nameServer, error) {
+	if len(opts.Servers) == 0 {
+		return []nameServer{localNameServer{}}, nil
+	}
+	servers := make([]nameServer, 0, len(opts.Servers))
+	for _, srv := range opts.Servers {
+		switch normalizeServerType(srv.Type) {
+		case "local":
+			servers = append(servers, localNameServer{})
+		case "https":
+			ns, err := newHTTPSNameServer(srv, opts.timeout())
+			if err != nil {
+				return nil, err
+			}
+			servers = append(servers, ns)
+		case "dot":
+			ns, err := newTLSNameServer(srv, opts.timeout())
+			if err != nil {
+				return nil, err
+			}
+			servers = append(servers, ns)
+		default:
+			return nil, fmt.Errorf("unsupported dns server type %q", srv.Type)
+		}
+	}
+	return servers, nil
+}
+
+func parseBogusNets(opts Options) ([]*net.IPNet, error) {
+	if opts.DisableBogusFilter {
+		return nil, nil
+	}
+	cidrs := []string{"198.18.0.0/15"}
+	cidrs = append(cidrs, opts.BogusNets...)
+	out := make([]*net.IPNet, 0, len(cidrs))
+	for _, cidr := range cidrs {
+		_, ipNet, err := net.ParseCIDR(strings.TrimSpace(cidr))
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, ipNet)
+	}
+	return out, nil
+}
+
+func (r *Resolver) filterIPs(ips []net.IP) []net.IP {
+	if r == nil || r.disableBogusFilter || len(r.bogusNets) == 0 {
+		return ips
+	}
+	out := make([]net.IP, 0, len(ips))
+	for _, ip := range ips {
+		if ip == nil {
+			continue
+		}
+		if isBogusIP(ip, r.bogusNets) {
+			continue
+		}
+		out = append(out, ip)
+	}
+	return out
+}
+
+func isBogusIP(ip net.IP, nets []*net.IPNet) bool {
+	if ip == nil {
+		return false
+	}
+	for _, ipNet := range nets {
+		if ipNet != nil && ipNet.Contains(ip) {
 			return true
 		}
 	}

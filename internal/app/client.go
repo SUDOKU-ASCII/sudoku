@@ -21,15 +21,17 @@ package app
 
 import (
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"net"
+	"os"
+	"os/signal"
 	"strings"
-	"sync"
-	"sync/atomic"
+	"syscall"
 
 	"github.com/SUDOKU-ASCII/sudoku/internal/config"
-	"github.com/SUDOKU-ASCII/sudoku/internal/controller"
+	"github.com/SUDOKU-ASCII/sudoku/internal/tunnel"
 	"github.com/SUDOKU-ASCII/sudoku/pkg/connutil"
 	"github.com/SUDOKU-ASCII/sudoku/pkg/crypto"
 	"github.com/SUDOKU-ASCII/sudoku/pkg/dnsutil"
@@ -37,21 +39,33 @@ import (
 	"github.com/SUDOKU-ASCII/sudoku/pkg/obfs/sudoku"
 )
 
-// peekConn replays bytes consumed while sniffing the protocol before reading from the wire.
-type peekConn struct {
+type PeekConn struct {
 	net.Conn
 	peeked []byte
 }
 
-func (c *peekConn) CloseWrite() error { return connutil.TryCloseWrite(c.Conn) }
+func (c *PeekConn) CloseWrite() error {
+	if c == nil {
+		return nil
+	}
+	return connutil.TryCloseWrite(c.Conn)
+}
 
-func (c *peekConn) CloseRead() error { return connutil.TryCloseRead(c.Conn) }
+func (c *PeekConn) CloseRead() error {
+	if c == nil {
+		return nil
+	}
+	return connutil.TryCloseRead(c.Conn)
+}
 
-func (c *peekConn) Read(p []byte) (int, error) {
+func (c *PeekConn) Read(p []byte) (n int, err error) {
 	if len(c.peeked) > 0 {
-		n := copy(p, c.peeked)
+		n = copy(p, c.peeked)
 		c.peeked = c.peeked[n:]
 		return n, nil
+	}
+	if c.Conn == nil {
+		return 0, io.EOF
 	}
 	return c.Conn.Read(p)
 }
@@ -95,7 +109,7 @@ func RunClientPool(configs []*config.Config, tableSets [][]*sudoku.Table) {
 		logx.Fatalf("Init", "Failed to build DNS resolver: %v", err)
 	}
 
-	out, err := buildOutbounds(runtimes)
+	dialer, err := buildOutboundDialer(runtimes)
 	if err != nil {
 		logx.Fatalf("Init", "Failed to build outbound dialer: %v", err)
 	}
@@ -104,17 +118,7 @@ func RunClientPool(configs []*config.Config, tableSets [][]*sudoku.Table) {
 
 	startReverseClient(primary.Config, &primary.BaseDialer)
 
-	cl := newClient(primary.Config, out, resolver)
-	if addr := primary.Config.ExternalController; addr != "" {
-		cl.tracker = controller.NewTracker()
-		stopAPI, err := controller.Start(controller.Options{
-			Addr: addr, Secret: primary.Config.Secret, Client: cl, Tracker: cl.tracker,
-		})
-		if err != nil {
-			logx.Fatalf("API", "External controller: %v", err)
-		}
-		defer stopAPI()
-	}
+	routeMgrs := buildRouteManagers(primary.Config)
 
 	l, err := net.Listen("tcp", fmt.Sprintf(":%d", primary.Config.LocalPort))
 	if err != nil {
@@ -123,49 +127,58 @@ func RunClientPool(configs []*config.Config, tableSets [][]*sudoku.Table) {
 
 	nodeLabels := make([]string, 0, len(runtimes))
 	for _, rt := range runtimes {
-		label := rt.NodeID
-		if rt.Config.Name != "" {
-			label = rt.Config.Name + " (" + label + ")"
-		}
-		nodeLabels = append(nodeLabels, label)
+		nodeLabels = append(nodeLabels, rt.NodeID)
 	}
 	logx.Infof("Client", "Client (Mixed) on :%d -> %s | Mode: %s | Rules: %d",
 		primary.Config.LocalPort, strings.Join(nodeLabels, ", "), primary.Config.ProxyMode, len(primary.Config.RuleURLs))
 
-	serveUntilShutdown("Client", l, cl.serveMixed)
+	// Graceful shutdown on SIGINT / SIGTERM.
+	sigCh := make(chan os.Signal, 1)
+	stopCh := make(chan struct{})
+	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
+	go func() {
+		<-sigCh
+		logx.Infof("Client", "Shutting down...")
+		close(stopCh)
+		_ = l.Close()
+	}()
+
+	var primaryTable *sudoku.Table
+	if len(primary.Tables) > 0 {
+		primaryTable = primary.Tables[0]
+	}
+	for {
+		c, err := l.Accept()
+		if err != nil {
+			if errors.Is(err, net.ErrClosed) {
+				return
+			}
+			select {
+			case <-stopCh:
+				return
+			default:
+				continue
+			}
+		}
+		go handleMixedConn(c, primary.Config, primaryTable, routeMgrs, dialer, resolver)
+	}
 }
 
-// client is what the mixed listener's handlers share.
-type client struct {
-	cfg      *config.Config
-	resolver *dnsutil.Resolver
-	out      *outbounds
-	routing  atomic.Pointer[routing]
-	modeMu   sync.Mutex          // serializes mode switches
-	tracker  *controller.Tracker // nil unless the external controller is on
-}
-
-func newClient(cfg *config.Config, out *outbounds, resolver *dnsutil.Resolver) *client {
-	c := &client{cfg: cfg, resolver: resolver, out: out}
-	c.routing.Store(newRouting(cfg.ProxyMode, cfg.RuleURLs))
-	return c
-}
-
-func (c *client) serveMixed(conn net.Conn) {
+func handleMixedConn(c net.Conn, cfg *config.Config, table *sudoku.Table, routeMgrs *routeManagers, dialer tunnel.Dialer, resolver *dnsutil.Resolver) {
 	buf := make([]byte, 1)
-	if _, err := io.ReadFull(conn, buf); err != nil {
-		conn.Close()
+	if _, err := io.ReadFull(c, buf); err != nil {
+		c.Close()
 		return
 	}
 
-	pConn := &peekConn{Conn: conn, peeked: buf}
+	pConn := &PeekConn{Conn: c, peeked: buf}
 
 	switch buf[0] {
 	case 0x05:
-		c.handleSocks5(pConn)
+		handleClientSocks5(pConn, cfg, table, routeMgrs, dialer, resolver)
 	case 0x04:
-		c.handleSocks4(pConn)
+		handleClientSocks4(pConn, cfg, table, routeMgrs, dialer, resolver)
 	default:
-		c.handleHTTP(pConn)
+		handleHTTP(pConn, cfg, table, routeMgrs, dialer, resolver)
 	}
 }

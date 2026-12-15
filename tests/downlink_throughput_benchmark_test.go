@@ -201,7 +201,7 @@ func handleBenchmarkTunnelConn(raw net.Conn, cfg *config.Config, tables []*sudok
 }
 
 func handleBenchmarkSudokuConn(raw net.Conn, cfg *config.Config, tables []*sudoku.Table, dialTarget func(string) (net.Conn, error)) {
-	conn, _, err := tunnel.ServerHandshake(raw, cfg, tables)
+	conn, _, err := tunnel.HandshakeAndUpgradeWithTablesMeta(raw, cfg, tables)
 	if err != nil {
 		_ = raw.Close()
 		return
@@ -459,7 +459,7 @@ func writeBenchmarkPayload(conn net.Conn, bytesPerConn int64) (int64, error) {
 		if remaining := bytesPerConn - written; remaining < int64(n) {
 			n = int(remaining)
 		}
-		if err := connutil.WriteFull(conn, chunk[:n]); err != nil {
+		if err := writeFullConn(conn, chunk[:n]); err != nil {
 			return written, err
 		}
 		written += int64(n)

@@ -52,12 +52,6 @@ const (
 	// single-tunnel large downloads while still staying well below the hard cap.
 	muxMaxDataPayload    = 128 * 1024
 	muxKeepaliveInterval = 15 * time.Second
-
-	// Frames with at most muxCoalesceMaxPayload bytes are queued and batched with the frames of
-	// other writers; larger ones are written directly, as copying them would cost more than the
-	// saved writes. A writer that finds muxCoalesceMaxPending bytes queued waits for its turn to write.
-	muxCoalesceMaxPayload = 4 * 1024
-	muxCoalesceMaxPending = 256 * 1024
 )
 
 var errMuxReceiveQueueFull = errors.New("mux receive queue full")
@@ -65,14 +59,9 @@ var errMuxReceiveQueueFull = errors.New("mux receive queue full")
 type muxSession struct {
 	conn net.Conn
 
-	// writeMu is held by whichever goroutine is writing to conn. Small frames wait in pending
-	// (guarded by pendMu) so that one write can carry the frames of several streams.
 	writeMu      sync.Mutex
 	writeHeader  [muxHeaderSize]byte
 	writeBuffers [2][]byte
-	pendMu       sync.Mutex
-	pending      []byte
-	spare        []byte
 
 	streamsMu sync.Mutex
 	streams   map[uint32]*muxStream
@@ -82,11 +71,10 @@ type muxSession struct {
 	closeOnce sync.Once
 	closeErr  error
 
-	// wroteSinceTick is set by sendFrame and consumed by the idle keepalive tick.
-	wroteSinceTick atomic.Bool
-	lastPong       atomic.Int64
-	keepaliveOnce  sync.Once
-	pongRequests   chan struct{}
+	lastWrite     atomic.Int64
+	lastPong      atomic.Int64
+	keepaliveOnce sync.Once
+	pongRequests  chan struct{}
 
 	onOpen func(stream *muxStream, payload []byte)
 }
@@ -99,6 +87,7 @@ func newMuxSession(conn net.Conn, onOpen func(stream *muxStream, payload []byte)
 		onOpen:       onOpen,
 		pongRequests: make(chan struct{}, 1),
 	}
+	s.lastWrite.Store(time.Now().UnixNano())
 	s.lastPong.Store(time.Now().UnixNano())
 	go s.readLoop()
 	go s.controlLoop()
@@ -141,7 +130,7 @@ func (s *muxSession) closeWithError(err error) {
 		s.streamsMu.Unlock()
 
 		for _, st := range streams {
-			st.abort(err)
+			st.closeNoSend(err)
 		}
 
 		close(s.closed)
@@ -188,168 +177,68 @@ func (s *muxSession) sendFrame(frameType byte, streamID uint32, payload []byte) 
 		return fmt.Errorf("mux payload too large: %d", len(payload))
 	}
 
-	var err error
-	if len(payload) <= muxCoalesceMaxPayload {
-		err = s.sendQueued(frameType, streamID, payload)
-	} else {
-		err = s.sendDirect(frameType, streamID, payload)
-	}
-	if err != nil {
-		return err
-	}
-	// Load first: the store only happens once per keepalive interval, so the hot path never
-	// writes the shared cache line.
-	if !s.wroteSinceTick.Load() {
-		s.wroteSinceTick.Store(true)
-	}
-	return nil
-}
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
 
-// sendQueued appends the frame to the pending batch, then writes the batch unless another
-// goroutine is already writing, which picks the frame up when it finishes its current write.
-func (s *muxSession) sendQueued(frameType byte, streamID uint32, payload []byte) error {
-	s.pendMu.Lock()
-	buf := append(s.pending, frameType)
-	buf = binary.BigEndian.AppendUint32(buf, streamID)
-	buf = binary.BigEndian.AppendUint32(buf, uint32(len(payload)))
-	s.pending = append(buf, payload...)
-	full := len(s.pending) >= muxCoalesceMaxPending
-	s.pendMu.Unlock()
-	return s.flushPending(full)
-}
+	header := s.writeHeader[:]
+	header[0] = frameType
+	binary.BigEndian.PutUint32(header[1:5], streamID)
+	binary.BigEndian.PutUint32(header[5:9], uint32(len(payload)))
 
-// flushPending writes the pending batch. Unless wait is set it gives up when another goroutine
-// holds the write role; that goroutine rechecks the batch after each write, so no frame is stranded.
-func (s *muxSession) flushPending(wait bool) error {
-	for {
-		if wait {
-			s.writeMu.Lock()
-		} else if !s.writeMu.TryLock() {
-			return nil
-		}
-		err := s.writePendingLocked()
-		s.writeMu.Unlock()
-		if err != nil {
-			return err
-		}
-		wait = false
-
-		s.pendMu.Lock()
-		empty := len(s.pending) == 0
-		s.pendMu.Unlock()
-		if empty {
-			return nil
-		}
-	}
-}
-
-// writePendingLocked writes the pending batch with one write; writeMu must be held.
-func (s *muxSession) writePendingLocked() error {
-	s.pendMu.Lock()
-	buf := s.pending
-	s.pending = s.spare[:0]
-	s.spare = nil
-	s.pendMu.Unlock()
-	if len(buf) == 0 {
-		s.recycleBatch(buf)
-		return nil
-	}
-
-	err := connutil.WriteFull(s.conn, buf)
-	s.recycleBatch(buf)
+	// AEAD can include the mux header in the payload record instead of
+	// encrypting and sending an extra tiny record for every frame.
+	s.writeBuffers[0], s.writeBuffers[1] = header, payload
+	_, err := connutil.WriteBuffers(s.conn, s.writeBuffers[:])
+	s.writeBuffers[0], s.writeBuffers[1] = nil, nil
 	if err != nil {
 		s.closeWithError(err)
-	}
-	return err
-}
-
-func (s *muxSession) recycleBatch(buf []byte) {
-	if cap(buf) > 1<<20 {
-		return
-	}
-	s.pendMu.Lock()
-	s.spare = buf[:0]
-	s.pendMu.Unlock()
-}
-
-// sendDirect writes a large frame behind any batch that is already pending, which keeps the
-// frames of a stream in order.
-func (s *muxSession) sendDirect(frameType byte, streamID uint32, payload []byte) error {
-	s.writeMu.Lock()
-	err := s.writePendingLocked()
-	if err == nil {
-		header := s.writeHeader[:]
-		header[0] = frameType
-		binary.BigEndian.PutUint32(header[1:5], streamID)
-		binary.BigEndian.PutUint32(header[5:9], uint32(len(payload)))
-
-		// AEAD can include the mux header in the payload record instead of
-		// encrypting and sending an extra tiny record for every frame.
-		s.writeBuffers[0], s.writeBuffers[1] = header, payload
-		_, err = connutil.WriteBuffers(s.conn, s.writeBuffers[:])
-		s.writeBuffers[0], s.writeBuffers[1] = nil, nil
-		if err != nil {
-			s.closeWithError(err)
-		}
-	}
-	s.writeMu.Unlock()
-	if err != nil {
 		return err
 	}
-	// Frames queued while this one was being written still need a writer.
-	_ = s.flushPending(false)
+	s.lastWrite.Store(time.Now().UnixNano())
 	return nil
 }
 
-// muxKeepaliveKind selects how a session proves to its peer (and to middleboxes) that it is alive.
-type muxKeepaliveKind uint8
+func (s *muxSession) startKeepalive(interval time.Duration) {
+	s.startKeepaliveMode(interval, false)
+}
 
-const (
-	// muxKeepaliveIdle sends an empty data frame after a full interval without any write.
-	muxKeepaliveIdle muxKeepaliveKind = iota
-	// muxKeepalivePing sends a ping every interval and closes the session once no pong
-	// has arrived for three intervals.
-	muxKeepalivePing
-)
+func (s *muxSession) startPingKeepalive(interval time.Duration) {
+	s.startKeepaliveMode(interval, true)
+}
 
-func (s *muxSession) startKeepalive(interval time.Duration, kind muxKeepaliveKind) {
+func (s *muxSession) startKeepaliveMode(interval time.Duration, ping bool) {
 	if s == nil || interval <= 0 {
 		return
 	}
 	s.keepaliveOnce.Do(func() {
-		s.wroteSinceTick.Store(false)
-		go s.keepaliveLoop(interval, kind)
-	})
-}
-
-func (s *muxSession) keepaliveLoop(interval time.Duration, kind muxKeepaliveKind) {
-	ticker := time.NewTicker(interval)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-ticker.C:
-			if !s.keepaliveTick(interval, kind) {
-				return
+		go func() {
+			ticker := time.NewTicker(interval)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-ticker.C:
+					if ping {
+						if time.Since(time.Unix(0, s.lastPong.Load())) > 3*interval {
+							s.closeWithError(errors.New("mux keepalive timeout"))
+							return
+						}
+						if err := s.sendFrame(muxFramePing, 0, nil); err != nil {
+							return
+						}
+						continue
+					}
+					if time.Since(time.Unix(0, s.lastWrite.Load())) < interval {
+						continue
+					}
+					if err := s.sendFrame(muxFrameData, 0, nil); err != nil {
+						return
+					}
+				case <-s.closed:
+					return
+				}
 			}
-		case <-s.closed:
-			return
-		}
-	}
-}
-
-// keepaliveTick reports whether the session is still usable.
-func (s *muxSession) keepaliveTick(interval time.Duration, kind muxKeepaliveKind) bool {
-	if kind == muxKeepalivePing {
-		if time.Since(time.Unix(0, s.lastPong.Load())) > 3*interval {
-			s.closeWithError(errors.New("mux keepalive timeout"))
-			return false
-		}
-		return s.sendFrame(muxFramePing, 0, nil) == nil
-	}
-	if s.wroteSinceTick.Swap(false) {
-		return true
-	}
-	return s.sendFrame(muxFrameData, 0, nil) == nil
+		}()
+	})
 }
 
 func (s *muxSession) requestPong() {
@@ -411,7 +300,7 @@ func (s *muxSession) readLoop() {
 				continue
 			}
 			if err := st.enqueue(chunk); err != nil {
-				st.abort(err)
+				st.closeNoSend(err)
 				s.removeStream(streamID)
 				// Sending a reset must not hold up unrelated streams.
 				go s.sendReset(streamID, err.Error())
@@ -479,7 +368,7 @@ func (s *muxSession) readLoop() {
 			if msg == "" {
 				msg = "reset"
 			}
-			st.abort(errors.New(msg))
+			st.closeNoSend(errors.New(msg))
 			s.removeStream(streamID)
 
 		default:
@@ -487,4 +376,269 @@ func (s *muxSession) readLoop() {
 			return
 		}
 	}
+}
+
+type muxStream struct {
+	session *muxSession
+	id      uint32
+
+	writeMu sync.Mutex
+	readMu  sync.Mutex // Serializes Read and WriteTo without blocking enqueue/close.
+
+	mu                sync.Mutex
+	cond              *sync.Cond
+	closed            bool
+	localReadClosed   bool
+	localWriteClosed  bool
+	remoteWriteClosed bool
+	closeErr          error
+	head              *muxChunk
+	tail              *muxChunk
+	// queuedBytes includes the chunk temporarily owned by WriteTo, if any.
+	queuedBytes int
+
+	localAddr  net.Addr
+	remoteAddr net.Addr
+}
+
+func newMuxStream(session *muxSession, id uint32) *muxStream {
+	st := &muxStream{
+		session:    session,
+		id:         id,
+		localAddr:  &net.TCPAddr{},
+		remoteAddr: &net.TCPAddr{},
+	}
+	st.cond = sync.NewCond(&st.mu)
+	return st
+}
+
+func (c *muxStream) closeNoSend(err error) {
+	if err == nil {
+		err = io.EOF
+	}
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return
+	}
+	c.closed = true
+	if c.closeErr == nil {
+		c.closeErr = err
+	}
+	c.cond.Broadcast()
+	c.mu.Unlock()
+}
+
+func (c *muxStream) closeRemoteWrite() bool {
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return false
+	}
+	c.remoteWriteClosed = true
+	// A remote CLOSE only ends the remote-to-local direction. Keep the
+	// stream registered while the local write side is still usable; removing
+	// it here would silently discard a valid response after CloseRead.
+	remove := c.localWriteClosed && c.remoteWriteClosed
+	c.cond.Broadcast()
+	c.mu.Unlock()
+	return remove
+}
+
+func (c *muxStream) closedErr() error {
+	c.mu.Lock()
+	err := c.closedErrLocked()
+	c.mu.Unlock()
+	return err
+}
+
+func (c *muxStream) closedErrLocked() error {
+	if c.closeErr == nil {
+		return io.ErrClosedPipe
+	}
+	return c.closeErr
+}
+
+func (c *muxStream) Read(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
+	c.readMu.Lock()
+	defer c.readMu.Unlock()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	if err := c.waitReadableLocked(); err != nil {
+		return 0, err
+	}
+
+	chunk := c.head
+	n := copy(p, chunk.data[chunk.off:])
+	chunk.off += n
+	if chunk.off == len(chunk.data) {
+		c.popChunkLocked().release()
+	}
+	c.queuedBytes -= n
+	return n, nil
+}
+
+func (c *muxStream) waitReadableLocked() error {
+	for c.head == nil && !c.closed && !c.localReadClosed && !c.remoteWriteClosed {
+		c.cond.Wait()
+	}
+	if c.head == nil {
+		switch {
+		case c.closed:
+			return c.closedErrLocked()
+		case c.localReadClosed:
+			return io.ErrClosedPipe
+		case c.remoteWriteClosed:
+			return io.EOF
+		}
+	}
+
+	return nil
+}
+
+func (c *muxStream) Write(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+
+	if c.session.isClosed() {
+		return 0, c.session.closedErr()
+	}
+	c.mu.Lock()
+	closed := c.closed
+	writeClosed := c.localWriteClosed
+	c.mu.Unlock()
+	if closed {
+		return 0, c.closedErr()
+	}
+	if writeClosed {
+		return 0, io.ErrClosedPipe
+	}
+
+	written := 0
+	for len(p) > 0 {
+		chunk := p
+		if len(chunk) > muxMaxDataPayload {
+			chunk = p[:muxMaxDataPayload]
+		}
+		if err := c.session.sendFrame(muxFrameData, c.id, chunk); err != nil {
+			return written, err
+		}
+		written += len(chunk)
+		p = p[len(chunk):]
+	}
+	return written, nil
+}
+
+func (c *muxStream) Close() error {
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+
+	c.mu.Lock()
+	if c.closed {
+		c.localReadClosed = true
+		c.discardQueueLocked()
+		c.mu.Unlock()
+		return nil
+	}
+	sendClose := !c.localWriteClosed
+	c.closed = true
+	c.localReadClosed = true
+	c.localWriteClosed = true
+	if c.closeErr == nil {
+		c.closeErr = io.ErrClosedPipe
+	}
+	c.discardQueueLocked()
+	c.cond.Broadcast()
+	c.mu.Unlock()
+
+	if c.session != nil {
+		if sendClose {
+			_ = c.session.sendFrame(muxFrameClose, c.id, nil)
+		}
+		c.session.removeStream(c.id)
+	}
+	return nil
+}
+
+func (c *muxStream) CloseWrite() error {
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+
+	c.mu.Lock()
+	if c.closed || c.localWriteClosed {
+		c.mu.Unlock()
+		return nil
+	}
+	c.localWriteClosed = true
+	remove := c.remoteWriteClosed || c.localReadClosed
+	c.mu.Unlock()
+
+	if c.session == nil {
+		return nil
+	}
+	err := c.session.sendFrame(muxFrameClose, c.id, nil)
+	if remove {
+		c.session.removeStream(c.id)
+	}
+	return err
+}
+
+func (c *muxStream) CloseRead() error {
+	c.mu.Lock()
+	if c.localReadClosed {
+		c.mu.Unlock()
+		return nil
+	}
+	c.localReadClosed = true
+	c.discardQueueLocked()
+	remove := c.localWriteClosed
+	c.cond.Broadcast()
+	c.mu.Unlock()
+
+	if remove && c.session != nil {
+		c.session.removeStream(c.id)
+	}
+	return nil
+}
+
+func (c *muxStream) LocalAddr() net.Addr  { return c.localAddr }
+func (c *muxStream) RemoteAddr() net.Addr { return c.remoteAddr }
+
+func (c *muxStream) SetDeadline(t time.Time) error {
+	_ = c.SetReadDeadline(t)
+	_ = c.SetWriteDeadline(t)
+	return nil
+}
+func (c *muxStream) SetReadDeadline(time.Time) error  { return nil }
+func (c *muxStream) SetWriteDeadline(time.Time) error { return nil }
+
+// enqueue takes ownership of chunk, including when the stream rejects it.
+func (c *muxStream) enqueue(chunk *muxChunk) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	if c.closed || c.localReadClosed || c.remoteWriteClosed || len(chunk.data) == 0 {
+		chunk.release()
+		return nil
+	}
+	if c.queuedBytes+len(chunk.data) > muxMaxQueuedBytesPerStream {
+		chunk.release()
+		return errMuxReceiveQueueFull
+	}
+	c.queuedBytes += len(chunk.data)
+	if c.tail == nil {
+		c.head = chunk
+	} else {
+		c.tail.next = chunk
+	}
+	c.tail = chunk
+	c.cond.Signal()
+	return nil
 }

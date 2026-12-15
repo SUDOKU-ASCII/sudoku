@@ -3,13 +3,13 @@
   <img src="./assets/logo-brutal.svg" width="100%">
     A Sudoku-based proxy protocol that abandons randomness and ushers in the era of plaintext / low-entropy / user-defined-fingerprint proxies
     <br>
-    theoretically solved the problem of traffic upstream and downstream parity
+    theoretically solved the problem of traffic upstream and downstream parity.
 </p>
 
 # Sudoku (ASCII)
 
 
-> Sudoku protocol has finished its last major update and optimization. Barring any pressing feat/perf needs from the community, Sudoku will transition into a slow-paced maintenance mode
+> Sudoku protocol is now supported by [Mihomo](https://github.com/MetaCubeX/mihomo) kernel!
 
 [![Build Status](https://img.shields.io/github/actions/workflow/status/SUDOKU-ASCII/sudoku/.github/workflows/release.yml?branch=main&style=for-the-badge)](https://github.com/SUDOKU-ASCII/sudoku/actions)
 [![Latest Release](https://img.shields.io/github/v/release/SUDOKU-ASCII/sudoku?style=for-the-badge)](https://github.com/SUDOKU-ASCII/sudoku/releases)
@@ -22,10 +22,12 @@
 
 After the original data bytes are mapped into Sudoku puzzles and sent to the other side, the peer can recover the original bytes by solving them. Because the mapping is diverse, users can freely decide what the traffic should look like.
 
-### Install Script (server)
-- https://github.com/SUDOKU-ASCII/easy-install
-
 ## Supported Clients
+
+Version requirements:
+- Mihomo-based clients: **Mihomo > v1.19.21** 
+- Official Android client Sudodroid: **Sudodroid >= v0.2.4**
+- Official Desktop client sudoku4x4: **sudoku4x4 >= v0.0.9**
 
 ### Android
 - **CMFA**: https://github.com/MetaCubeX/ClashMetaForAndroid
@@ -38,6 +40,12 @@ After the original data bytes are mapped into Sudoku puzzles and sent to the oth
 
 ### Desktop (Windows/macOS/Linux)
 - **Sudoku Desktop (official Sudoku desktop client)**: https://github.com/SUDOKU-ASCII/sudoku-desktop
+
+### Routers (OpenWrt)
+- **OpenClash**: https://github.com/vernesong/OpenClash
+
+### Install Script (server/tools)
+- https://github.com/SUDOKU-ASCII/easy-install
 
 ## Core Features
 
@@ -82,14 +90,6 @@ Recommended setup (two-layer Sudoku):
 
 This makes the client appear to “connect to the outer server”, while the actual handshake and data tunnel are completed by the inner server. The outer layer only replays the already-read prefix bytes to the inner layer in order, then forwards traffic in both directions.
 (~~Of course, the middle jump box is also a full Sudoku server.~~)
-
-### Multi-User Control
-Add a `users` whitelist to the server config to run one server for many people. Each entry is identified by the user hash the client already sends in the handshake, so no protocol change is involved:
-*   **Whitelist**: a connection whose hash is not listed is rejected even if its handshake succeeds.
-*   **Per-user limits**: `bandwidth` (Mbps, applied to the payload the client actually perceives, per direction), `data` (GB of wire traffic, tx+rx), and `blocked`.
-*   **Readable logs**: set an `alias` (an email, a nickname) and logs show `[User:alias]` instead of a hash.
-
-See [configs/README.md](./configs/README.md#users-server-whitelist) for the fields.
 
 ### Drawbacks (TODO)
 1.  **Packet Format**: TCP native; UDP is relayed via UoT (UDP-over-TCP) without exposing a raw UDP listener.

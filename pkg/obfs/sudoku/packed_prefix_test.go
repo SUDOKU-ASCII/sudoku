@@ -7,8 +7,8 @@ import (
 )
 
 func TestPackedConn_ProtectedPrefixPadding(t *testing.T) {
-	table := mustTable(t, "packed-prefix-seed", "prefer_ascii")
-	mock := &memConn{}
+	table := NewTable("packed-prefix-seed", "prefer_ascii")
+	mock := &MockConn{}
 	writer := NewPackedConn(mock, table, 0, 0)
 	writer.rng = newSudokuRand(1)
 
@@ -27,7 +27,7 @@ func TestPackedConn_ProtectedPrefixPadding(t *testing.T) {
 	maxHintRun := 0
 	currentHintRun := 0
 	for i, b := range wire[:20] {
-		if isHint(table.layout, b) {
+		if table.layout.isHint(b) {
 			if firstHint == -1 {
 				firstHint = i
 			}
@@ -51,7 +51,7 @@ func TestPackedConn_ProtectedPrefixPadding(t *testing.T) {
 		t.Fatalf("prefix still exposes long hint run: %d", maxHintRun)
 	}
 
-	reader := NewPackedConn(&memConn{readBuf: wire}, table, 0, 0)
+	reader := NewPackedConn(&MockConn{readBuf: wire}, table, 0, 0)
 	decoded := make([]byte, len(payload))
 	if _, err := io.ReadFull(reader, decoded); err != nil {
 		t.Fatalf("read back: %v", err)

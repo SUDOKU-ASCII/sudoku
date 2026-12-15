@@ -17,19 +17,11 @@ along with this program. If not, see <http://www.gnu.org/licenses/>.
 In addition, no derivative work may use the name or imply association
 with this application without prior consent.
 */
-// Go 1.24+ enables MPTCP for TCP listeners by default on Linux, and an MPTCP
-// listener is the precondition of the published CVE-2026-98432 exploit chain.
-// This program does not use MPTCP; keep listeners on plain TCP. The complete
-// fix is a patched host kernel -- this only removes the MPTCP attack path.
-//go:debug multipathtcp=0
 package main
 
 import (
-	"errors"
 	"flag"
 	"os"
-	"path/filepath"
-	"strings"
 
 	"github.com/SUDOKU-ASCII/sudoku/internal/app"
 	"github.com/SUDOKU-ASCII/sudoku/internal/cli"
@@ -120,13 +112,12 @@ func main() {
 
 	if *setupWizard {
 		result, err := cli.RunSetupWizard(configPaths.First("server.config.json"), *publicHost)
-		if errors.Is(err, cli.ErrSetupCancelled) {
-			logx.Infof("CLI", "Setup cancelled, nothing was written")
-			os.Exit(1)
-		}
 		if err != nil {
 			logx.Fatalf("CLI", "Setup failed: %v", err)
 		}
+		logx.Infof("CLI", "Server config saved to %s", result.ServerConfigPath)
+		logx.Infof("CLI", "Client config saved to %s", result.ClientConfigPath)
+		logx.Infof("CLI", "Short link: %s", result.ShortLink)
 
 		tables, err := app.BuildTables(result.ServerConfig)
 		if err != nil {
@@ -182,6 +173,5 @@ func main() {
 	if err != nil {
 		logx.Fatalf("CLI", "Failed to build table: %v", err)
 	}
-	cfg.UsageFile = strings.TrimSuffix(paths[0], filepath.Ext(paths[0])) + ".usage.json"
 	app.RunServer(cfg, tables)
 }

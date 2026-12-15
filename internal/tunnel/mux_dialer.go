@@ -20,6 +20,7 @@ with this application without prior consent.
 package tunnel
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"io"
@@ -28,6 +29,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/SUDOKU-ASCII/sudoku/internal/protocol"
 	"github.com/SUDOKU-ASCII/sudoku/pkg/obfs/httpmask"
 )
 
@@ -47,10 +49,11 @@ type MuxDialer struct {
 }
 
 func (d *MuxDialer) Dial(destAddrStr string) (net.Conn, error) {
-	payload, err := encodeMuxOpenTarget(destAddrStr)
-	if err != nil {
-		return nil, err
+	var addrBuf bytes.Buffer
+	if err := protocol.WriteAddress(&addrBuf, destAddrStr); err != nil {
+		return nil, fmt.Errorf("encode address failed: %w", err)
 	}
+	payload := addrBuf.Bytes()
 
 	var lastErr error
 	for range 2 {
@@ -78,7 +81,7 @@ func openMuxStream(sess *muxSession, payload []byte) (net.Conn, error) {
 	st := newMuxStream(sess, streamID)
 	sess.registerStream(st)
 	if err := sess.sendFrame(muxFrameOpen, streamID, payload); err != nil {
-		st.abort(err)
+		st.closeNoSend(err)
 		sess.removeStream(streamID)
 		return nil, err
 	}
@@ -252,7 +255,7 @@ func (d *MuxDialer) createSession(ctx context.Context) (*muxSession, error) {
 		return nil, fmt.Errorf("mux requires multiplex=on (got %q)", d.Config.MultiplexMode())
 	}
 
-	baseConn, err := d.dial(ctx, obfsUplinkPure)
+	baseConn, err := d.dialBaseContext(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -277,11 +280,11 @@ func (d *MuxDialer) createSession(ctx context.Context) (*muxSession, error) {
 		return nil, net.ErrClosed
 	}
 	sess := newMuxSession(baseConn, nil)
-	kind := muxKeepaliveIdle
 	if d.Config.HTTPMaskTunnelEnabled() && strings.ToLower(strings.TrimSpace(d.Config.HTTPMask.Mode)) != "ws" {
-		kind = muxKeepalivePing
+		sess.startPingKeepalive(muxKeepaliveInterval)
+	} else {
+		sess.startKeepalive(muxKeepaliveInterval)
 	}
-	sess.startKeepalive(muxKeepaliveInterval, kind)
 	return sess, nil
 }
 

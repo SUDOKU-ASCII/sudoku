@@ -51,8 +51,6 @@ go build -o sudoku ./cmd/sudoku-tunnel
 ```
 提示：如果你没有在 `fallback_address` 上准备诱饵网页服务，可以把 `"suspicious_action"` 设为 `"silent"`，对可疑连接直接丢弃。
 
-要和别人共用这台服务器？加上 `users` 白名单，就能给每个人设置别名、限速、流量额度，或者封禁，详见 [Users（服务端白名单）](./README.md#users服务端白名单)。不配置时，任何持有有效私钥的人都能连接。
-
 ## 5. 准备客户端配置（client.config.json）
 可直接从模板 `configs/client.config.json` 复制，把 `server_address` 改成你的服务器地址和端口，把 `key` 换成 Available Private Key：
 ```json
@@ -152,4 +150,3 @@ ssh -p 2222 127.0.0.1
 注意：
 - TCP 隧道入口是 **精确路径** `/ssh`（不要带尾斜杠），并协商 WebSocket 子协议 `sudoku-tcp-v1`。
 - 自签证书自测可加 `-rev-insecure`（生产环境不要用）。
-- 端口复用（可选）：不需要额外开放 `reverse.listen`。将其绑定到回环地址（如 `127.0.0.1:8081`），并把 `fallback_address` 设为同一地址、`suspicious_action` 设为 `"fallback"`，即可只公开 Sudoku 的协议端口（`local_port`，如 8080）；无法完成 Sudoku 握手的流量会回落到反代入口，反代访问也使用该端口，例如 `http://<server>:8080/gitea/`。

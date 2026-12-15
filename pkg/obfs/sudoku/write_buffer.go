@@ -2,7 +2,6 @@ package sudoku
 
 import (
 	"io"
-	"math"
 
 	"github.com/SUDOKU-ASCII/sudoku/pkg/connutil"
 )
@@ -13,19 +12,21 @@ const maxEncodedWriteSize = 32 * 1024
 // Fill the remaining space with complete payload bytes, then send that buffer.
 // Padding at the end belongs to the caller's Write, never to an internal batch.
 func writeSudokuPayload(w io.Writer, buf []byte, table *Table, rng *sudokuRand, threshold uint64, p []byte) ([]byte, int, error) {
-	maxExpansion := maxPaddedExpansion
+	maxExpansion := 9 // one leading pad and four (pad, hint) pairs
 	if threshold == 0 {
 		maxExpansion = 4
 	}
-	needed := min(min(len(p), maxEncodedWriteSize)*maxExpansion+encodeSlack, maxEncodedWriteSize)
-	buf = growWriteBuf(buf, needed)
+	needed := min(min(len(p), maxEncodedWriteSize)*maxExpansion+1, maxEncodedWriteSize)
+	if cap(buf) < needed {
+		buf = make([]byte, 0, needed)
+	}
 	out := buf[:0]
 	total, buffered := 0, 0
 	for len(p) > 0 {
-		n := min(len(p), (cap(out)-len(out)-encodeSlack)/maxExpansion)
+		n := min(len(p), (cap(out)-len(out)-1)/maxExpansion)
 		if n == 0 {
 			if err := writeEncoded(w, out); err != nil {
-				return releaseWriteBuf(out), total, err
+				return out[:0], total, err
 			}
 			total += buffered
 			buffered = 0
@@ -36,43 +37,13 @@ func writeSudokuPayload(w io.Writer, buf []byte, table *Table, rng *sudokuRand, 
 		buffered += n
 		p = p[n:]
 	}
-	if threshold != 0 {
-		draw := rng.Uint64()
-		if draw&math.MaxUint32 < threshold {
-			pool := table.layout.paddingPool
-			out = append(out, pool[(draw>>32)*uint64(len(pool))>>32])
-		}
+	if threshold >= probOne || (threshold != 0 && uint64(rng.Uint32()) < threshold) {
+		out = append(out, table.PaddingPool[rng.Intn(len(table.PaddingPool))])
 	}
 	if err := writeEncoded(w, out); err != nil {
-		return releaseWriteBuf(out), total, err
+		return out[:0], total, err
 	}
-	return releaseWriteBuf(out), total + buffered, nil
-}
-
-// retainedWriteBytes is the encode buffer a connection keeps between writes.
-// Larger encodes borrow a pooled buffer for the duration of one Write.
-const retainedWriteBytes = 2048
-
-// growWriteBuf returns an empty buffer with room for need bytes, borrowed from
-// bufferPool when need exceeds what a connection may retain.
-func growWriteBuf(buf []byte, need int) []byte {
-	if cap(buf) >= need {
-		return buf[:0]
-	}
-	if need <= retainedWriteBytes {
-		return make([]byte, 0, need)
-	}
-	return getBuffer()[:0]
-}
-
-// releaseWriteBuf keeps a small buffer for the next Write and returns a pooled
-// one.
-func releaseWriteBuf(buf []byte) []byte {
-	if cap(buf) <= retainedWriteBytes {
-		return buf[:0]
-	}
-	putBuffer(buf)
-	return nil
+	return out[:0], total + buffered, nil
 }
 
 // Keep transport writes near the decoder's read-buffer size. Larger writes can

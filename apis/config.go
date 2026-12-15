@@ -88,17 +88,17 @@ func BuildTables(cfg *Config) ([]*sudoku.Table, error) {
 	if c.TableIndex < 0 {
 		return nil, fmt.Errorf("TableIndex must be >= 0, got %d", c.TableIndex)
 	}
-	tables, err := cachedTables(c)
+	ts, err := sudoku.NewTableSet(c.Key, c.ASCII, c.CustomTables)
 	if err != nil {
 		return nil, err
 	}
-	if len(tables) == 0 {
+	if ts == nil || len(ts.Tables) == 0 {
 		return nil, fmt.Errorf("no sudoku tables configured")
 	}
-	if c.TableIndex >= len(tables) {
-		return nil, fmt.Errorf("TableIndex %d out of range for %d table(s)", c.TableIndex, len(tables))
+	if c.TableIndex >= len(ts.Tables) {
+		return nil, fmt.Errorf("TableIndex %d out of range for %d table(s)", c.TableIndex, len(ts.Tables))
 	}
-	return tables, nil
+	return ts.Tables, nil
 }
 
 // BuildTables builds every configured table candidate.

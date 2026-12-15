@@ -7,7 +7,7 @@
 
 # Sudoku (ASCII)
 
-> sudoku协议已完成最后大规模的更新和优化，如社区无确实需要变动的feat/perf的需求，sudoku将进入缓慢更新的后维护期
+> Sudoku 协议目前已被 [Mihomo](https://github.com/MetaCubeX/mihomo) 内核支持！
 
 [![构建状态](https://img.shields.io/github/actions/workflow/status/SUDOKU-ASCII/sudoku/.github/workflows/release.yml?branch=main&style=for-the-badge)](https://github.com/SUDOKU-ASCII/sudoku/actions)
 [![最新版本](https://img.shields.io/github/v/release/SUDOKU-ASCII/sudoku?style=for-the-badge)](https://github.com/SUDOKU-ASCII/sudoku/releases)
@@ -17,10 +17,13 @@
 
 将原始数据字节映射为数独题目后发给另一端，对方解出题目即可得到原始数据，由于映射的多样性，使得用户可以自由决定流的外观。
 
-## 一键安装脚本（服务端）
-- https://github.com/SUDOKU-ASCII/easy-install
 
 ## 客户端支持
+
+版本要求：
+- 基于 Mihomo 内核的客户端：**Mihomo > v1.19.21**
+- 官方安卓客户端 Sudodroid：**Sudodroid >= v0.2.4**
+- 官方桌面客户端 sudoku4x4: **sudoku4x4 >= v0.0.9**
 
 ### Android
 - **CMFA**：https://github.com/MetaCubeX/ClashMetaForAndroid
@@ -33,6 +36,13 @@
 
 ### 桌面端（Windows/macOS/Linux）
 - **Sudoku Desktop（官方 Sudoku 桌面客户端）**：https://github.com/SUDOKU-ASCII/sudoku-desktop
+
+### 软路由（OpenWrt）
+- **OpenClash**：https://github.com/vernesong/OpenClash
+
+### 一键安装脚本（服务端/工具）
+- https://github.com/SUDOKU-ASCII/easy-install
+
 
 ## 核心特性
 
@@ -78,14 +88,6 @@ Fallback 的主要价值不止是“回落到网页”，更常见的是把它�
 
 这样客户端看起来“连的是外层”，但实际握手与数据通道都在内层完成；外层只负责在握手失败时把已读到的前缀字节按顺序重放给内层，然后做双向转发。
 （~~当然中间跳板也是完整的 sudoku 服务器~~）
-
-### 多用户控制
-在服务端配置里加入 `users` 白名单,一台服务端即可服务多个用户。用户由客户端握手中本就携带的用户哈希识别,无需改动协议:
-*   **白名单**:哈希不在列表中的连接,即使握手成功也会被拒绝。
-*   **按用户限制**:`bandwidth`(Mbps,限制的是客户端实际可感知的负载速率,分上下行)、`data`(GB,按 wire 流量双向累计)、`blocked`(封禁)。
-*   **日志可读**:设置 `alias`(邮箱、昵称等),日志中显示 `[User:alias]` 而不是哈希。
-
-字段说明见 [configs/README.zh_CN.md](./configs/README.zh_CN.md)。
 
 ### 缺点（TODO）
 1.  **数据包格式**: 原生 TCP，UDP 通过 UoT（UDP-over-TCP）隧道支持，暂不暴露原生 UDP 监听。

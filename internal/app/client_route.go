@@ -35,33 +35,20 @@ var resolveWithCache = func(ctx context.Context, resolver *dnsutil.Resolver, add
 	if resolver != nil {
 		return resolver.Resolve(ctx, addr)
 	}
-	return dnsutil.Resolve(ctx, addr)
-}
-
-type routeAction uint8
-
-const (
-	routeActionProxy routeAction = iota
-	routeActionDirect
-	routeActionReject
-)
-
-func (a routeAction) String() string {
-	switch a {
-	case routeActionDirect:
-		return "DIRECT"
-	case routeActionReject:
-		return "REJECT"
-	default:
-		return "PROXY"
-	}
+	return dnsutil.ResolveWithCache(ctx, addr)
 }
 
 type routeDecision struct {
-	action routeAction
-	match  string        // what logs show, e.g. "DIRECT/DOMAIN-SUFFIX(example.cn)" or "MODE(global)"
-	rule   geodata.Match // the rule that matched; zero when the mode decided
+	action     string
+	match      string
+	directAddr string
 }
+
+const (
+	routeActionProxy  = "PROXY"
+	routeActionDirect = "DIRECT"
+	routeActionReject = "REJECT"
+)
 
 type routeManagers struct {
 	direct *geodata.Manager
@@ -69,8 +56,11 @@ type routeManagers struct {
 	reject *geodata.Manager
 }
 
-func buildRouteManagers(mode string, ruleURLs []string) *routeManagers {
-	directURLs, proxyURLs, rejectURLs := config.RuntimeRuleURLs(mode, ruleURLs)
+func buildRouteManagers(cfg *config.Config) *routeManagers {
+	if cfg == nil {
+		return nil
+	}
+	directURLs, proxyURLs, rejectURLs := config.RuntimeRuleURLs(cfg.ProxyMode, cfg.RuleURLs)
 	mgrs := &routeManagers{}
 	if len(directURLs) > 0 {
 		mgrs.direct = geodata.GetInstance(directURLs)
@@ -91,75 +81,72 @@ func (d routeDecision) shouldProxy() bool {
 	return d.action == routeActionProxy
 }
 
-// match reports the decision for action when its rule set claims the destination.
-// Direct rules also cover local networks; proxy and reject rules do not.
-func (m *routeManagers) match(action routeAction, destAddr string, destIP net.IP) (routeDecision, bool) {
+func (m *routeManagers) managerForAction(action string) *geodata.Manager {
 	if m == nil {
-		return routeDecision{}, false
+		return nil
 	}
-	var (
-		hit  bool
-		rule geodata.Match
-	)
 	switch action {
 	case routeActionDirect:
-		if m.direct != nil {
-			hit, rule = m.direct.MatchRuleOrLocal(destAddr, destIP)
-		}
+		return m.direct
 	case routeActionProxy:
-		if m.proxy != nil {
-			hit, rule = m.proxy.MatchRule(destAddr, destIP)
-		}
+		return m.proxy
 	case routeActionReject:
-		if m.reject != nil {
-			hit, rule = m.reject.MatchRule(destAddr, destIP)
-		}
+		return m.reject
+	default:
+		return nil
 	}
-	if !hit {
-		return routeDecision{}, false
-	}
-	return routeDecision{action: action, match: action.String() + "/" + rule.String(), rule: rule}, true
 }
 
-// routing is the mode and the rules a client routes by. Switching mode swaps it whole, so no
-// decision mixes one mode with another mode's rules.
-type routing struct {
-	mode string // "pac", "global" or "direct"
-	mgrs *routeManagers
-}
-
-func newRouting(mode string, ruleURLs []string) *routing {
-	return &routing{mode: mode, mgrs: buildRouteManagers(mode, ruleURLs)}
-}
-
-func (r *routing) decide(destAddr string, destIP net.IP) routeDecision {
-	return decideRoute(r.mode, r.mgrs, destAddr, destIP)
-}
-
-func decideRoute(mode string, mgrs *routeManagers, destAddr string, destIP net.IP) routeDecision {
-	if d, ok := mgrs.match(routeActionReject, destAddr, destIP); ok {
-		return d
-	}
-	if d, ok := mgrs.match(routeActionProxy, destAddr, destIP); ok {
-		return d
+func decideRoute(cfg *config.Config, mgrs *routeManagers, destAddr string, destIP net.IP) routeDecision {
+	decision := routeDecision{action: routeActionProxy, match: "MODE(global)", directAddr: destAddr}
+	if cfg == nil {
+		decision.match = "CFG(nil)"
+		return decision
 	}
 
-	switch mode {
+	if matched, match, _ := matchRuleManager(mgrs, routeActionReject, destAddr, destIP); matched {
+		return routeDecision{action: routeActionReject, match: match, directAddr: destAddr}
+	}
+	if matched, match, _ := matchRuleManager(mgrs, routeActionProxy, destAddr, destIP); matched {
+		return routeDecision{action: routeActionProxy, match: match, directAddr: destAddr}
+	}
+
+	switch cfg.ProxyMode {
 	case "direct":
-		return routeDecision{action: routeActionDirect, match: "MODE(direct)"}
+		return routeDecision{action: routeActionDirect, match: "MODE(direct)", directAddr: destAddr}
 	case "global":
-		return routeDecision{action: routeActionProxy, match: "MODE(global)"}
+		return routeDecision{action: routeActionProxy, match: "MODE(global)", directAddr: destAddr}
 	case "pac":
 		if mgrs == nil || mgrs.direct == nil {
-			return routeDecision{action: routeActionProxy, match: "PAC(no-rules)"}
+			decision.match = "PAC(no-rules)"
+			return decision
 		}
-		if d, ok := mgrs.match(routeActionDirect, destAddr, destIP); ok {
-			return d
+
+		if matched, match, directAddr := matchRuleManager(mgrs, routeActionDirect, destAddr, destIP); matched {
+			return routeDecision{action: routeActionDirect, match: match, directAddr: directAddr}
 		}
-		return routeDecision{action: routeActionProxy, match: "PAC/NONE"}
+		decision.match = "PAC/NONE"
+		return decision
 	default:
-		return routeDecision{action: routeActionProxy, match: "MODE(unknown)"}
+		decision.match = "MODE(unknown)"
+		return decision
 	}
+}
+
+func matchRuleManager(mgrs *routeManagers, action string, destAddr string, destIP net.IP) (bool, string, string) {
+	mgr := mgrs.managerForAction(action)
+	if mgr == nil {
+		return false, "", ""
+	}
+
+	ok, m := mgr.MatchCN(destAddr, destIP)
+	if action != routeActionDirect {
+		ok, m = mgr.MatchRule(destAddr, destIP)
+	}
+	if ok {
+		return true, action + "/" + m.String(), destAddr
+	}
+	return false, "", ""
 }
 
 func logRoute(network string, src net.Addr, destAddr string, decision routeDecision) {
@@ -167,13 +154,12 @@ func logRoute(network string, src net.Addr, destAddr string, decision routeDecis
 	if src != nil {
 		srcStr = src.String()
 	}
-	name := decision.action.String()
-	actionText := logx.Bold(logx.Magenta(name))
+	actionText := logx.Bold(logx.Magenta(decision.action))
 	switch decision.action {
 	case routeActionDirect:
-		actionText = logx.Bold(logx.Green(name))
+		actionText = logx.Bold(logx.Green(decision.action))
 	case routeActionReject:
-		actionText = logx.Bold(logx.Red(name))
+		actionText = logx.Bold(logx.Red(decision.action))
 	}
 	logx.Infof(strings.ToUpper(strings.TrimSpace(network)), "%s --> %s match %s using %s", srcStr, destAddr, logx.Yellow(decision.match), actionText)
 }

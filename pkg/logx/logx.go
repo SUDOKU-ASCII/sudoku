@@ -20,13 +20,11 @@ with this application without prior consent.
 package logx
 
 import (
-	"bytes"
 	"fmt"
 	"os"
 	"strings"
 	"sync"
 	"time"
-	"unicode"
 
 	"golang.org/x/term"
 )
@@ -48,18 +46,6 @@ var (
 	writeMu sync.Mutex
 )
 
-const maxPooledBufBytes = 4 << 10
-
-var bufPool = sync.Pool{New: func() any {
-	b := make([]byte, 0, 256)
-	return &b
-}}
-
-var (
-	levelNames  = [...]string{LevelDebug: "debug", LevelInfo: "info", LevelWarn: "warn", LevelError: "error"}
-	levelColors = [...]string{LevelDebug: "\x1b[2m", LevelInfo: "\x1b[36m", LevelWarn: "\x1b[33m", LevelError: "\x1b[31m"}
-)
-
 func Infof(component, format string, args ...any)  { logf(LevelInfo, component, format, args...) }
 func Warnf(component, format string, args ...any)  { logf(LevelWarn, component, format, args...) }
 func Errorf(component, format string, args ...any) { logf(LevelError, component, format, args...) }
@@ -68,7 +54,18 @@ func Errorf(component, format string, args ...any) { logf(LevelError, component,
 // It is intended for interactive CLI input.
 func Promptf(component, format string, args ...any) {
 	initOnce.Do(initConfig)
-	emit(LevelInfo, component, format, args, false)
+	ts := time.Now().Format("15:04:05")
+
+	line := fmt.Sprintf(format, args...)
+	if strings.TrimSpace(component) != "" {
+		component = strings.TrimSpace(component)
+		component = "[" + component + "]"
+	}
+
+	prefix := fmt.Sprintf("%s %s %s", Dim(ts), colorLevel(LevelInfo, strings.ToLower(levelName(LevelInfo))), Magenta(component))
+	writeMu.Lock()
+	_, _ = fmt.Fprint(os.Stdout, strings.TrimSpace(prefix), " ", line)
+	writeMu.Unlock()
 }
 
 func Fatalf(component, format string, args ...any) {
@@ -89,40 +86,20 @@ func logf(lvl Level, component, format string, args ...any) {
 	if lvl < minLevel {
 		return
 	}
-	emit(lvl, component, format, args, true)
-}
 
-// emit writes "<time> <level> [component] <message>" with a single write, reusing pooled buffers.
-func emit(lvl Level, component, format string, args []any, newline bool) {
-	bp := bufPool.Get().(*[]byte)
-	buf := (*bp)[:0]
+	ts := time.Now().Format("15:04:05")
+	levelText := strings.ToLower(levelName(lvl))
 
-	now := time.Now()
-	var clock [8]byte
-	buf = appendStyled(buf, "\x1b[2m", now.AppendFormat(clock[:0], "15:04:05"))
-	buf = append(buf, ' ')
-	buf = appendStyled(buf, levelColors[lvl], levelNames[lvl])
-	buf = append(buf, ' ')
-	buf = appendComponent(buf, component)
-	buf = bytes.TrimRightFunc(buf, unicode.IsSpace)
-	buf = append(buf, ' ')
-	msgStart := len(buf)
-	buf = fmt.Appendf(buf, format, args...)
-	if newline {
-		if subscribed.Load() {
-			publish(now, lvl, component, buf[msgStart:])
-		}
-		buf = append(buf, '\n')
+	line := fmt.Sprintf(format, args...)
+	if strings.TrimSpace(component) != "" {
+		component = strings.TrimSpace(component)
+		component = "[" + component + "]"
 	}
 
+	prefix := fmt.Sprintf("%s %s %s", Dim(ts), colorLevel(lvl, levelText), Magenta(component))
 	writeMu.Lock()
-	_, _ = os.Stdout.Write(buf)
+	_, _ = fmt.Fprintln(os.Stdout, strings.TrimSpace(prefix), line)
 	writeMu.Unlock()
-
-	if cap(buf) <= maxPooledBufBytes {
-		*bp = buf
-		bufPool.Put(bp)
-	}
 }
 
 func initConfig() {
@@ -159,37 +136,39 @@ func detectColor() bool {
 	return true
 }
 
+func levelName(lvl Level) string {
+	switch lvl {
+	case LevelDebug:
+		return "DEBUG"
+	case LevelInfo:
+		return "INFO"
+	case LevelWarn:
+		return "WARN"
+	case LevelError:
+		return "ERROR"
+	default:
+		return "INFO"
+	}
+}
+
+func colorLevel(lvl Level, s string) string {
+	switch lvl {
+	case LevelDebug:
+		return Dim(s)
+	case LevelInfo:
+		return Cyan(s)
+	case LevelWarn:
+		return Yellow(s)
+	case LevelError:
+		return Red(s)
+	default:
+		return s
+	}
+}
+
 func color(code, s string) string {
 	if !useColor || s == "" {
 		return s
 	}
 	return code + s + "\x1b[0m"
-}
-
-// appendStyled appends s wrapped in an ANSI color code when color output is on.
-func appendStyled[S ~string | ~[]byte](buf []byte, code string, s S) []byte {
-	if !useColor || len(s) == 0 {
-		return append(buf, s...)
-	}
-	buf = append(buf, code...)
-	buf = append(buf, s...)
-	return append(buf, "\x1b[0m"...)
-}
-
-// appendComponent appends "[component]" in magenta; a blank component is passed through as is.
-func appendComponent(buf []byte, component string) []byte {
-	trimmed := strings.TrimSpace(component)
-	if trimmed == "" {
-		return appendStyled(buf, "\x1b[35m", component)
-	}
-	if useColor {
-		buf = append(buf, "\x1b[35m"...)
-	}
-	buf = append(buf, '[')
-	buf = append(buf, trimmed...)
-	buf = append(buf, ']')
-	if useColor {
-		buf = append(buf, "\x1b[0m"...)
-	}
-	return buf
 }

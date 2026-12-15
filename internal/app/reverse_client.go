@@ -37,7 +37,10 @@ func startReverseClient(cfg *config.Config, baseDialer *tunnel.BaseDialer) {
 		return
 	}
 
-	clientID := cfg.Reverse.ClientID
+	clientID := ""
+	if cfg.Reverse != nil {
+		clientID = cfg.Reverse.ClientID
+	}
 	routes := append([]config.ReverseRoute(nil), cfg.Reverse.Routes...)
 
 	go func() {

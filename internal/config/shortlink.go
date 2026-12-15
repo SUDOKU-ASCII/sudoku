@@ -33,7 +33,6 @@ import (
 
 // shortLinkPayload holds the minimal fields we expose in sudoku:// links.
 type shortLinkPayload struct {
-	Name           string   `json:"n,omitempty"`  // optional node name
 	Host           string   `json:"h"`            // server host / IP
 	Port           int      `json:"p"`            // server port
 	Key            string   `json:"k"`            // shared key
@@ -68,7 +67,6 @@ func BuildShortLinkFromConfig(cfg *Config, advertiseHost string) (string, error)
 	}
 
 	payload := shortLinkPayload{
-		Name: strings.TrimSpace(cfg.Name),
 		Host: host,
 		Port: port,
 		Key:  cfg.Key,
@@ -89,14 +87,22 @@ func BuildShortLinkFromConfig(cfg *Config, advertiseHost string) (string, error)
 	}
 
 	payload.DisableHTTPMask = cfg.HTTPMask.Disable
-	if mode := normalizeLower(cfg.HTTPMask.Mode); mode != "" && mode != "legacy" {
+	mode := strings.ToLower(strings.TrimSpace(cfg.HTTPMask.Mode))
+	if mode != "" && mode != "legacy" {
 		payload.HTTPMaskMode = mode
 	}
-	payload.HTTPMaskTLS = cfg.HTTPMask.TLS
-	payload.HTTPMaskHost = strings.TrimSpace(cfg.HTTPMask.Host)
-	payload.HTTPMaskPath = strings.TrimSpace(cfg.HTTPMask.PathRoot)
-	if mux := cfg.MultiplexMode(); mux != "off" {
-		payload.HTTPMaskMux = mux
+	if cfg.HTTPMask.TLS {
+		payload.HTTPMaskTLS = true
+	}
+	if strings.TrimSpace(cfg.HTTPMask.Host) != "" {
+		payload.HTTPMaskHost = strings.TrimSpace(cfg.HTTPMask.Host)
+	}
+	if strings.TrimSpace(cfg.HTTPMask.PathRoot) != "" {
+		payload.HTTPMaskPath = strings.TrimSpace(cfg.HTTPMask.PathRoot)
+	}
+	muxMode := cfg.MultiplexMode()
+	if muxMode != "" && muxMode != "off" {
+		payload.HTTPMaskMux = muxMode
 	}
 
 	payload.ASCII = encodeASCII(cfg.ASCII)
@@ -135,7 +141,6 @@ func BuildConfigFromShortLink(link string) (*Config, error) {
 	}
 
 	cfg := &Config{
-		Name:          payload.Name,
 		Mode:          "client",
 		Transport:     "tcp",
 		LocalPort:     payload.MixPort,
@@ -175,25 +180,31 @@ func BuildConfigFromShortLink(link string) (*Config, error) {
 }
 
 func encodeASCII(mode string) string {
-	canonical, err := sudoku.NormalizeASCIIMode(mode)
+	normalized, err := sudoku.NormalizeASCIIMode(mode)
 	if err != nil {
-		return normalizeLower(mode)
+		normalized = strings.ToLower(strings.TrimSpace(mode))
 	}
-	switch canonical {
-	case "prefer_ascii":
+	switch normalized {
+	case "prefer_ascii", "ascii":
 		return "ascii"
-	case "prefer_entropy":
+	case "", "prefer_entropy", "entropy":
 		return "entropy"
 	default:
-		return canonical
+		return normalized
 	}
 }
 
 func decodeASCII(val string) string {
-	if canonical, err := sudoku.NormalizeASCIIMode(val); err == nil {
-		return canonical
+	normalized, err := sudoku.NormalizeASCIIMode(val)
+	if err == nil {
+		return normalized
 	}
-	return "prefer_entropy"
+	switch strings.ToLower(strings.TrimSpace(val)) {
+	case "ascii", "prefer_ascii":
+		return "prefer_ascii"
+	default:
+		return "prefer_entropy"
+	}
 }
 
 func deriveAdvertiseAddress(cfg *Config, advertiseHost string) (string, int, error) {

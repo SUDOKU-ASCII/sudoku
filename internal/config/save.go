@@ -27,7 +27,12 @@ import (
 
 // Save writes the config to disk with indentation.
 func Save(path string, cfg *Config) error {
-	if dir := filepath.Dir(path); dir != "." {
+	if cfg == nil {
+		return nil
+	}
+
+	dir := filepath.Dir(path)
+	if dir != "." {
 		if err := os.MkdirAll(dir, 0o755); err != nil {
 			return err
 		}
@@ -37,11 +42,9 @@ func Save(path string, cfg *Config) error {
 	if err != nil {
 		return err
 	}
+	defer f.Close()
+
 	enc := json.NewEncoder(f)
 	enc.SetIndent("", "  ")
-	if err := enc.Encode(cfg); err != nil {
-		f.Close()
-		return err
-	}
-	return f.Close()
+	return enc.Encode(cfg)
 }

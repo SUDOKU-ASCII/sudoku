@@ -48,15 +48,23 @@ type BaseDialer struct {
 // DialBase establishes a Sudoku tunnel connection to the configured server,
 // performing the handshake but not requesting any target address.
 func (d *BaseDialer) DialBase() (net.Conn, error) {
-	return d.dial(context.Background(), obfsUplinkPure)
+	return d.dialBaseWithUplinkMode(ObfsUplinkPure)
 }
 
 // DialReverseBase establishes a reverse-session tunnel using packed uplink on the client side.
 func (d *BaseDialer) DialReverseBase() (net.Conn, error) {
-	return d.dial(context.Background(), obfsUplinkPacked)
+	return d.dialBaseWithUplinkMode(ObfsUplinkPacked)
 }
 
-func (d *BaseDialer) dialHTTPMaskTunnel(dialCtx context.Context, table *sudoku.Table, tableHint uint32, hasTableHint bool, uplinkMode obfsUplinkMode, upgrade func(net.Conn) (net.Conn, error)) (net.Conn, error) {
+func (d *BaseDialer) dialBase() (net.Conn, error) {
+	return d.dialBaseContext(context.Background())
+}
+
+func (d *BaseDialer) dialBaseContext(ctx context.Context) (net.Conn, error) {
+	return d.dialBaseWithUplinkModeContext(ctx, ObfsUplinkPure)
+}
+
+func (d *BaseDialer) dialHTTPMaskTunnel(dialCtx context.Context, table *sudoku.Table, tableHint uint32, hasTableHint bool, uplinkMode ObfsUplinkMode, upgrade func(net.Conn) (net.Conn, error)) (net.Conn, error) {
 	if d.Config == nil {
 		return nil, fmt.Errorf("missing config")
 	}
@@ -66,7 +74,7 @@ func (d *BaseDialer) dialHTTPMaskTunnel(dialCtx context.Context, table *sudoku.T
 		EnablePureDownlink: d.Config.EnablePureDownlink,
 		PaddingMin:         d.Config.PaddingMin,
 		PaddingMax:         d.Config.PaddingMax,
-		PackedUplink:       uplinkMode == obfsUplinkPacked,
+		PackedUplink:       uplinkMode == ObfsUplinkPacked,
 	}, table, tableHint, hasTableHint, kipUserHashFromPrivateKey(d.PrivateKey, d.Config.Key), KIPFeatAll)
 	if err != nil {
 		return nil, err
@@ -102,7 +110,11 @@ func (d *BaseDialer) pickTable() (*sudoku.Table, uint32, bool, error) {
 	return d.Tables[idx], d.Tables[idx].Hint(), true, nil
 }
 
-func (d *BaseDialer) dial(ctx context.Context, uplinkMode obfsUplinkMode) (net.Conn, error) {
+func (d *BaseDialer) dialBaseWithUplinkMode(uplinkMode ObfsUplinkMode) (net.Conn, error) {
+	return d.dialBaseWithUplinkModeContext(context.Background(), uplinkMode)
+}
+
+func (d *BaseDialer) dialBaseWithUplinkModeContext(ctx context.Context, uplinkMode ObfsUplinkMode) (net.Conn, error) {
 	if d.Config == nil {
 		return nil, fmt.Errorf("missing config")
 	}
@@ -132,7 +144,7 @@ func (d *BaseDialer) dial(ctx context.Context, uplinkMode obfsUplinkMode) (net.C
 		resolveCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 		defer cancel()
 
-		serverAddr, err := dnsutil.Resolve(resolveCtx, d.Config.ServerAddress)
+		serverAddr, err := dnsutil.ResolveWithCache(resolveCtx, d.Config.ServerAddress)
 		if err != nil {
 			return nil, fmt.Errorf("resolve server address failed: %w", err)
 		}
@@ -184,7 +196,7 @@ func (d *BaseDialer) dialTarget(destAddrStr string) (net.Conn, error) {
 	if strings.TrimSpace(destAddrStr) == "" {
 		return nil, fmt.Errorf("empty target address")
 	}
-	cConn, err := d.DialBase()
+	cConn, err := d.dialBase()
 	if err != nil {
 		return nil, err
 	}
@@ -196,7 +208,7 @@ func (d *BaseDialer) dialTarget(destAddrStr string) (net.Conn, error) {
 }
 
 func (d *BaseDialer) dialUoT() (net.Conn, error) {
-	conn, err := d.DialBase()
+	conn, err := d.dialBase()
 	if err != nil {
 		return nil, err
 	}

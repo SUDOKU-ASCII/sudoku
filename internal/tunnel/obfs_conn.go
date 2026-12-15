@@ -28,14 +28,14 @@ import (
 	"github.com/SUDOKU-ASCII/sudoku/pkg/obfs/sudoku"
 )
 
-type obfsUplinkMode byte
+type ObfsUplinkMode byte
 
 const (
-	obfsUplinkPure obfsUplinkMode = iota
-	obfsUplinkPacked
+	ObfsUplinkPure ObfsUplinkMode = iota
+	ObfsUplinkPacked
 )
 
-type recordingConn interface {
+type RecordingObfsConn interface {
 	net.Conn
 	StopRecording()
 	GetBufferedAndRecorded() []byte
@@ -85,11 +85,15 @@ func (c *connWithObfsMeta) CloseRead() error {
 	return connutil.TryCloseRead(c.Conn)
 }
 
-func wrapConnWithObfsMeta(conn net.Conn, uplinkMode obfsUplinkMode) net.Conn {
+func WrapConnWithObfsMeta(conn net.Conn, uplinkMode ObfsUplinkMode) net.Conn {
 	if conn == nil {
 		return nil
 	}
-	return &connWithObfsMeta{Conn: conn, uplinkPacked: uplinkMode == obfsUplinkPacked}
+	return &connWithObfsMeta{Conn: conn, uplinkPacked: uplinkMode == ObfsUplinkPacked}
+}
+
+func wrapConnWithObfsMeta(conn net.Conn, uplinkMode ObfsUplinkMode) net.Conn {
+	return WrapConnWithObfsMeta(conn, uplinkMode)
 }
 
 type downlinkWriterSwitcher interface {
@@ -107,7 +111,7 @@ func ConnUplinkPacked(conn net.Conn) (bool, bool) {
 	return v.SudokuUplinkPacked(), true
 }
 
-func switchConnDownlinkWriter(conn net.Conn, writer io.Writer, closers ...func() error) bool {
+func SwitchConnDownlinkWriter(conn net.Conn, writer io.Writer, closers ...func() error) bool {
 	switch v := conn.(type) {
 	case downlinkWriterSwitcher:
 		v.ReplaceWriter(writer, closers...)
@@ -121,7 +125,7 @@ func switchConnDownlinkWriter(conn net.Conn, writer io.Writer, closers ...func()
 	return false
 }
 
-func buildClientObfsConnForMode(raw net.Conn, table *sudoku.Table, paddingMin, paddingMax int, pureDownlink bool, uplinkMode obfsUplinkMode) net.Conn {
+func buildClientObfsConnForMode(raw net.Conn, table *sudoku.Table, paddingMin, paddingMax int, pureDownlink bool, uplinkMode ObfsUplinkMode) net.Conn {
 	uplinkTable := table
 	downlinkTable := table.OppositeDirection()
 
@@ -135,7 +139,7 @@ func buildClientObfsConnForMode(raw net.Conn, table *sudoku.Table, paddingMin, p
 	var writer io.Writer
 	var closers []func() error
 	switch uplinkMode {
-	case obfsUplinkPacked:
+	case ObfsUplinkPacked:
 		packed := sudoku.NewPackedConn(raw, uplinkTable, paddingMin, paddingMax)
 		writer = packed
 		closers = append(closers, packed.Flush)
@@ -146,10 +150,10 @@ func buildClientObfsConnForMode(raw net.Conn, table *sudoku.Table, paddingMin, p
 	return wrapConnWithObfsMeta(sudoku.NewDirectionalConn(raw, reader, writer, closers...), uplinkMode)
 }
 
-func buildServerObfsConnForMode(raw net.Conn, table *sudoku.Table, paddingMin, paddingMax int, pureDownlink bool, uplinkMode obfsUplinkMode, record bool) (recordingConn, net.Conn) {
-	var uplink recordingConn
+func buildServerObfsConnForMode(raw net.Conn, table *sudoku.Table, paddingMin, paddingMax int, pureDownlink bool, uplinkMode ObfsUplinkMode, record bool) (RecordingObfsConn, net.Conn) {
+	var uplink RecordingObfsConn
 	switch uplinkMode {
-	case obfsUplinkPacked:
+	case ObfsUplinkPacked:
 		uplink = sudoku.NewPackedConnWithRecord(raw, table, paddingMin, paddingMax, record)
 	default:
 		uplink = sudoku.NewConn(raw, table, paddingMin, paddingMax, record)
@@ -160,15 +164,15 @@ func buildServerObfsConnForMode(raw net.Conn, table *sudoku.Table, paddingMin, p
 
 // buildObfsConnForClient builds the obfuscation layer for client side, keeping Sudoku on uplink.
 func buildObfsConnForClient(raw net.Conn, table *sudoku.Table, cfg *config.Config) net.Conn {
-	return buildClientObfsConnForMode(raw, table, cfg.PaddingMin, cfg.PaddingMax, cfg.EnablePureDownlink, obfsUplinkPure)
+	return buildClientObfsConnForMode(raw, table, cfg.PaddingMin, cfg.PaddingMax, cfg.EnablePureDownlink, ObfsUplinkPure)
 }
 
 func buildReverseObfsConnForClient(raw net.Conn, table *sudoku.Table, cfg *config.Config) net.Conn {
-	return buildClientObfsConnForMode(raw, table, cfg.PaddingMin, cfg.PaddingMax, cfg.EnablePureDownlink, obfsUplinkPacked)
+	return buildClientObfsConnForMode(raw, table, cfg.PaddingMin, cfg.PaddingMax, cfg.EnablePureDownlink, ObfsUplinkPacked)
 }
 
 // buildObfsConnForServer builds the obfuscation layer for server side, keeping Sudoku on uplink.
 // It returns the reader Sudoku connection (for fallback recording) and the composed net.Conn.
-func buildObfsConnForServer(raw net.Conn, table *sudoku.Table, cfg *config.Config, uplinkMode obfsUplinkMode, record bool) (recordingConn, net.Conn) {
+func buildObfsConnForServer(raw net.Conn, table *sudoku.Table, cfg *config.Config, uplinkMode ObfsUplinkMode, record bool) (RecordingObfsConn, net.Conn) {
 	return buildServerObfsConnForMode(raw, table, cfg.PaddingMin, cfg.PaddingMax, cfg.EnablePureDownlink, uplinkMode, record)
 }

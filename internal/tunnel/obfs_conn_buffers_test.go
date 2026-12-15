@@ -32,7 +32,7 @@ func TestObfsMetaPreservesRecordWriteBuffers(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			wrapped := wrapConnWithObfsMeta(record, obfsUplinkPacked)
+			wrapped := WrapConnWithObfsMeta(record, ObfsUplinkPacked)
 			buffers := net.Buffers{[]byte("header"), []byte("payload")}
 			n, err := connutil.WriteBuffers(wrapped, buffers)
 			if n != 13 || err != nil {
