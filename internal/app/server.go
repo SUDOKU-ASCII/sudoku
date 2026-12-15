@@ -20,44 +20,53 @@ with this application without prior consent.
 package app
 
 import (
-	"bytes"
 	"fmt"
 	"net"
-	"os"
-	"os/signal"
 	"strings"
-	"syscall"
 	"time"
 
 	"github.com/SUDOKU-ASCII/sudoku/internal/config"
-	"github.com/SUDOKU-ASCII/sudoku/internal/handler"
 	"github.com/SUDOKU-ASCII/sudoku/internal/protocol"
 	"github.com/SUDOKU-ASCII/sudoku/internal/reverse"
 	"github.com/SUDOKU-ASCII/sudoku/internal/tunnel"
+	"github.com/SUDOKU-ASCII/sudoku/internal/users"
 	"github.com/SUDOKU-ASCII/sudoku/pkg/connutil"
 	"github.com/SUDOKU-ASCII/sudoku/pkg/logx"
 	"github.com/SUDOKU-ASCII/sudoku/pkg/obfs/httpmask"
 	"github.com/SUDOKU-ASCII/sudoku/pkg/obfs/sudoku"
 )
 
-// logUserInfo logs an info message, prepending [User:hash] when userHash is non-empty.
-func logUserInfo(tag, userHash, format string, args ...interface{}) {
-	if userHash != "" {
-		format = "[User:" + userHash + "] " + format
+// logUserInfo logs an info message, prepending [User:label] when label is non-empty.
+func logUserInfo(tag, label, format string, args ...interface{}) {
+	if label != "" {
+		format = "[User:" + label + "] " + format
 	}
 	logx.Infof(tag, format, args...)
 }
 
-// logUserWarn logs a warning message, prepending [User:hash] when userHash is non-empty.
-func logUserWarn(tag, userHash, format string, args ...interface{}) {
-	if userHash != "" {
-		format = "[User:" + userHash + "] " + format
+// logUserWarn logs a warning message, prepending [User:label] when label is non-empty.
+func logUserWarn(tag, label, format string, args ...interface{}) {
+	if label != "" {
+		format = "[User:" + label + "] " + format
 	}
 	logx.Warnf(tag, format, args...)
 }
 
 func RunServer(cfg *config.Config, tables []*sudoku.Table) {
 	logx.InstallStd()
+
+	userReg, err := users.NewRegistry(cfg.Users)
+	if err != nil {
+		logx.Fatalf("Server", "%v", err)
+	}
+	if userReg != nil {
+		logx.Infof("Server", "User whitelist enabled (%d users)", len(cfg.Users))
+		stopUsage, err := userReg.TrackUsage(cfg.UsageFile)
+		if err != nil {
+			logx.Fatalf("Server", "load user usage: %v (fix or delete the file to reset usage)", err)
+		}
+		defer stopUsage()
+	}
 
 	// Listen on TCP port.
 	l, err := net.Listen("tcp", fmt.Sprintf(":%d", cfg.LocalPort))
@@ -90,43 +99,37 @@ func RunServer(cfg *config.Config, tables []*sudoku.Table) {
 				EnablePureDownlink: cfg.EnablePureDownlink,
 				PaddingMin:         cfg.PaddingMin,
 				PaddingMax:         cfg.PaddingMax,
+				WireWrap: func(userHash string, raw net.Conn) net.Conn {
+					if u := userReg.Lookup(userHash); u != nil && !u.Blocked {
+						return u.WrapWire(raw)
+					}
+					return raw
+				},
 			}, tables, tunnel.AllowHandshakeReplay),
-			PassThroughOnReject: func() bool {
-				if cfg.SuspiciousAction == "silent" {
-					return true
-				}
-				return cfg.SuspiciousAction == "fallback" && strings.TrimSpace(cfg.FallbackAddr) != ""
-			}(),
+			PassThroughOnReject: cfg.SuspiciousAction == "silent" ||
+				cfg.SuspiciousAction == "fallback" && strings.TrimSpace(cfg.FallbackAddr) != "",
 		})
 	}
 
-	// Graceful shutdown on SIGINT / SIGTERM.
-	sigCh := make(chan os.Signal, 1)
-	stopCh := make(chan struct{})
-	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
-	go func() {
-		<-sigCh
-		logx.Infof("Server", "Shutting down...")
-		close(stopCh)
-		_ = l.Close()
-	}()
-
-	for {
-		c, err := l.Accept()
-		if err != nil {
-			// If the listener was closed by signal, exit gracefully.
-			select {
-			case <-stopCh:
-				return
-			default:
-				continue
-			}
-		}
-		go handleServerConn(c, cfg, tables, tunnelSrv, revMgr)
-	}
+	serveUntilShutdown("Server", l, func(c net.Conn) {
+		handleServerConn(c, cfg, tables, tunnelSrv, revMgr, userReg)
+	})
 }
 
-func handleServerConn(rawConn net.Conn, cfg *config.Config, tables []*sudoku.Table, tunnelSrv *httpmask.TunnelServer, revMgr *reverse.Manager) {
+// rejectReason explains why a handshaked user may not open a session, or returns "" when it may.
+func rejectReason(user *users.User) string {
+	switch {
+	case user == nil:
+		return "not in users whitelist"
+	case user.Blocked:
+		return "blocked"
+	case user.Exceeded():
+		return "data quota exceeded"
+	}
+	return ""
+}
+
+func handleServerConn(rawConn net.Conn, cfg *config.Config, tables []*sudoku.Table, tunnelSrv *httpmask.TunnelServer, revMgr *reverse.Manager, userReg *users.Registry) {
 	if tunnelSrv != nil {
 		res, c, err := tunnelSrv.HandleConn(rawConn)
 		if err != nil {
@@ -140,16 +143,16 @@ func handleServerConn(rawConn net.Conn, cfg *config.Config, tables []*sudoku.Tab
 		case httpmask.HandleStartTunnel:
 			inner := *cfg
 			inner.HTTPMask.Disable = true
-			handleSudokuServerConn(c, rawConn, &inner, tables, false, revMgr)
+			handleSudokuServerConn(c, rawConn, &inner, tables, false, revMgr, userReg)
 			return
 		case httpmask.HandlePassThrough:
 			if r, ok := c.(interface{ IsHTTPMaskRejected() bool }); ok && r.IsHTTPMaskRejected() {
 				// Replay the rejected HTTPMask prefix once, then continue streaming from the raw TCP conn.
 				// Passing the replay wrapper as both arguments would duplicate the prefix on fallback.
-				handler.HandleSuspicious(c, rawConn, cfg)
+				handleSuspicious(c, rawConn, cfg)
 				return
 			}
-			handleSudokuServerConn(c, rawConn, cfg, tables, true, revMgr)
+			handleSudokuServerConn(c, rawConn, cfg, tables, true, revMgr, userReg)
 			return
 		default:
 			rawConn.Close()
@@ -157,12 +160,21 @@ func handleServerConn(rawConn net.Conn, cfg *config.Config, tables []*sudoku.Tab
 		}
 	}
 
-	handleSudokuServerConn(rawConn, rawConn, cfg, tables, true, revMgr)
+	handleSudokuServerConn(rawConn, rawConn, cfg, tables, true, revMgr, userReg)
 }
 
-func handleSudokuServerConn(handshakeConn net.Conn, rawConn net.Conn, cfg *config.Config, tables []*sudoku.Table, allowFallback bool, revMgr *reverse.Manager) {
+func handleSudokuServerConn(handshakeConn net.Conn, rawConn net.Conn, cfg *config.Config, tables []*sudoku.Table, allowFallback bool, revMgr *reverse.Manager, userReg *users.Registry) {
+	// Early-handshake conns are already wire-wrapped inside WrapConn; everything else is counted here.
+	var wire *users.WireConn
+	if userReg != nil {
+		if _, early := httpmask.EarlyHandshakeUserHash(handshakeConn); !early {
+			wire = users.NewWireConn(handshakeConn)
+			handshakeConn = wire
+		}
+	}
+
 	// Use Tunnel Abstraction for Handshake and Upgrade
-	tunnelConn, meta, err := tunnel.HandshakeAndUpgradeWithTablesMeta(handshakeConn, cfg, tables)
+	tunnelConn, meta, err := tunnel.ServerHandshake(handshakeConn, cfg, tables)
 	if err != nil {
 		if suspErr, ok := err.(*tunnel.SuspiciousError); ok {
 			logx.Warnf("Security", "Suspicious connection: %v", suspErr.Err)
@@ -170,7 +182,7 @@ func handleSudokuServerConn(handshakeConn net.Conn, rawConn net.Conn, cfg *confi
 			if allowFallback {
 				// Use handshakeConn for proxying so we preserve any pre-read/replayed bytes (e.g. HTTP tunnel pass-through prefixes),
 				// but still use suspErr.Conn to extract any consumed/recorded bytes for the fallback.
-				handler.HandleSuspicious(suspErr.Conn, handshakeConn, cfg)
+				handleSuspicious(suspErr.Conn, handshakeConn, cfg)
 			} else {
 				rawConn.Close()
 			}
@@ -184,6 +196,25 @@ func handleSudokuServerConn(handshakeConn net.Conn, rawConn net.Conn, cfg *confi
 	userHash := ""
 	if meta != nil {
 		userHash = meta.UserHash
+	}
+	label := userHash
+	if userReg != nil {
+		user := userReg.Lookup(userHash)
+		if reason := rejectReason(user); reason != "" {
+			// Aliases fall back to the hash, so a private key never reaches the log.
+			who := userHash
+			if user != nil {
+				who = user.Alias
+			}
+			logx.Warnf("Server", "[User:%s] rejected: %s", who, reason)
+			_ = tunnelConn.Close()
+			return
+		}
+		label = user.Alias
+		if wire != nil {
+			wire.Bind(user)
+		}
+		tunnelConn = user.WrapPayload(tunnelConn)
 	}
 
 	// Read the first KIP control message to detect session type (UoT / Mux / Reverse / normal).
@@ -203,22 +234,22 @@ func handleSudokuServerConn(handshakeConn net.Conn, rawConn net.Conn, cfg *confi
 
 	switch msg.Type {
 	case tunnel.KIPTypeStartUoT:
-		logUserInfo("Server/UoT", userHash, "session start")
+		logUserInfo("Server/UoT", label, "session start")
 		if err := tunnel.HandleUoTServer(tunnelConn); err != nil {
-			logUserWarn("Server/UoT", userHash, "session end: %v", err)
+			logUserWarn("Server/UoT", label, "session end: %v", err)
 		} else {
-			logUserInfo("Server/UoT", userHash, "session end")
+			logUserInfo("Server/UoT", label, "session end")
 		}
 		return
 	case tunnel.KIPTypeStartMux:
-		logUserInfo("Server/Mux", userHash, "session start")
+		logUserInfo("Server/Mux", label, "session start")
 		logConnect := func(addr string) {
-			logUserInfo("Server/Mux", userHash, "Connecting to %s", addr)
+			logUserInfo("Server/Mux", label, "Connecting to %s", addr)
 		}
 		if err := tunnel.HandleMuxServer(tunnelConn, logConnect); err != nil {
-			logUserWarn("Server/Mux", userHash, "session end: %v", err)
+			logUserWarn("Server/Mux", label, "session end: %v", err)
 		} else {
-			logUserInfo("Server/Mux", userHash, "session end")
+			logUserInfo("Server/Mux", label, "session end")
 		}
 		return
 	case tunnel.KIPTypeStartRev:
@@ -226,21 +257,21 @@ func handleSudokuServerConn(handshakeConn net.Conn, rawConn net.Conn, cfg *confi
 			logx.Warnf("Server/Reverse", "reverse proxy not enabled (missing reverse.listen)")
 			return
 		}
-		logUserInfo("Server/Reverse", userHash, "session start")
-		if err := reverse.HandleServerSession(tunnelConn, userHash, revMgr, msg.Payload); err != nil {
-			logUserWarn("Server/Reverse", userHash, "session end: %v", err)
+		logUserInfo("Server/Reverse", label, "session start")
+		if err := reverse.HandleServerSession(tunnelConn, revMgr, msg.Payload); err != nil {
+			logUserWarn("Server/Reverse", label, "session end: %v", err)
 		} else {
-			logUserInfo("Server/Reverse", userHash, "session end")
+			logUserInfo("Server/Reverse", label, "session end")
 		}
 		return
 	case tunnel.KIPTypeOpenTCP:
-		destAddrStr, _, _, err := protocol.ReadAddress(bytes.NewReader(msg.Payload))
+		destAddrStr, err := protocol.DecodeAddress(msg.Payload)
 		if err != nil {
 			logx.Warnf("Server", "Failed to decode target address: %v", err)
 			return
 		}
 
-		logUserInfo("Server", userHash, "Connecting to %s", destAddrStr)
+		logUserInfo("Server", label, "Connecting to %s", destAddrStr)
 
 		target, err := net.DialTimeout("tcp", destAddrStr, 10*time.Second)
 		if err != nil {

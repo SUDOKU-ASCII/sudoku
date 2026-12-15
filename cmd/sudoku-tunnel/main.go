@@ -20,8 +20,11 @@ with this application without prior consent.
 package main
 
 import (
+	"errors"
 	"flag"
 	"os"
+	"path/filepath"
+	"strings"
 
 	"github.com/SUDOKU-ASCII/sudoku/internal/app"
 	"github.com/SUDOKU-ASCII/sudoku/internal/cli"
@@ -112,12 +115,13 @@ func main() {
 
 	if *setupWizard {
 		result, err := cli.RunSetupWizard(configPaths.First("server.config.json"), *publicHost)
+		if errors.Is(err, cli.ErrSetupCancelled) {
+			logx.Infof("CLI", "Setup cancelled, nothing was written")
+			os.Exit(1)
+		}
 		if err != nil {
 			logx.Fatalf("CLI", "Setup failed: %v", err)
 		}
-		logx.Infof("CLI", "Server config saved to %s", result.ServerConfigPath)
-		logx.Infof("CLI", "Client config saved to %s", result.ClientConfigPath)
-		logx.Infof("CLI", "Short link: %s", result.ShortLink)
 
 		tables, err := app.BuildTables(result.ServerConfig)
 		if err != nil {
@@ -173,5 +177,6 @@ func main() {
 	if err != nil {
 		logx.Fatalf("CLI", "Failed to build table: %v", err)
 	}
+	cfg.UsageFile = strings.TrimSuffix(paths[0], filepath.Ext(paths[0])) + ".usage.json"
 	app.RunServer(cfg, tables)
 }
